@@ -28,7 +28,19 @@ const nextConfig = {
   poweredByHeader: false,
   images: { remotePatterns: [{ protocol: "https", hostname: "image.tmdb.org" }] },
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      // HTML must revalidate so a new deploy never strands users on stale
+      // JS chunk references; hashed static assets stay immutable.
+      {
+        source: "/((?!_next/static|_next/image|favicon.ico|icon.svg|manifest.webmanifest).*)",
+        headers: [{ key: "Cache-Control", value: "no-cache, must-revalidate" }],
+      },
+      {
+        source: "/_next/static/:path*",
+        headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }],
+      },
+    ];
   },
 };
 export default nextConfig;

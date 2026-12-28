@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import ChunkGuard from "@/components/ChunkGuard";
 
 export const metadata: Metadata = {
   title: { default: "AintFlix — Movies, Series & Anime", template: "%s · AintFlix" },
@@ -27,7 +28,7 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" data-theme="dark" style={{ background: "#000" }}>
-      <body style={{ background: "#0b0b10" }}>{children}</body>
+      <body style={{ background: "#0b0b10" }}><ChunkGuard />{children}</body>
     </html>
   );
 }

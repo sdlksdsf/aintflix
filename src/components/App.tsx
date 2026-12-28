@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import type { CustomList, Preferences, RatingValue, SessionPayload, Title, WatchEntry } from "@/lib/types";
+import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type SessionPayload, type Title, type WatchEntry } from "@/lib/types";
 import { ALL_GENRES, episodesFor } from "@/lib/catalog";
 import { moreLikeThis, recommend } from "@/lib/recommend";
 import { Art, Card, PagedGrid, Row, durationLabel, fmtTime, type CardHandlers } from "./ui";
@@ -15,6 +15,39 @@ const api = async (path: string, init?: RequestInit) => {
   const data = await res.json().catch(() => ({}));
   return { ok: res.ok, status: res.status, data };
 };
+
+/* Defensive normalization: a partial/old session or catalog payload (e.g.
+   saved before a feature shipped) must never crash the logged-in UI. */
+function normalizeSession(data: unknown): SessionPayload | null {
+  const d = data as Partial<SessionPayload> | null;
+  if (!d || !d.user) return null;
+  return {
+    ...(d as SessionPayload),
+    preferences: { ...DEFAULT_PREFS, ...(d.preferences ?? {}) },
+    history: Array.isArray(d.history) ? d.history.filter((h) => h && typeof h.titleId === "string") : [],
+    watchlist: Array.isArray(d.watchlist) ? d.watchlist.filter((x) => typeof x === "string") : [],
+    ratings: d.ratings && typeof d.ratings === "object" ? d.ratings : {},
+    lists: Array.isArray(d.lists)
+      ? d.lists.filter(Boolean).map((l) => ({ ...l, titleIds: Array.isArray(l.titleIds) ? l.titleIds : [] }))
+      : [],
+  };
+}
+
+function sanitizeTitles(raw: unknown): Title[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((t) => t && typeof t.id === "string" && typeof t.name === "string")
+    .map((t) => ({
+      ...t,
+      genres: Array.isArray(t.genres) ? t.genres : [],
+      cast: Array.isArray(t.cast) ? t.cast : [],
+      hues: Array.isArray(t.hues) && t.hues.length >= 2 ? t.hues : [350, 20],
+      score: typeof t.score === "number" ? t.score : 0,
+      popularity: typeof t.popularity === "number" ? t.popularity : 0,
+      year: typeof t.year === "number" ? t.year : 0,
+      synopsis: typeof t.synopsis === "string" ? t.synopsis : "",
+    })) as Title[];
+}
 
 const ROW_LABELS: Record<string, string> = {
   continue: "Continue Watching",
@@ -1179,14 +1212,14 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true);
     const { ok, data } = await api("/api/catalog");
-    if (ok) setCatalog(data.titles as Title[]);
+    if (ok) setCatalog(sanitizeTitles(data.titles));
     setCatalogLoading(false);
   }, []);
 
   const refreshSession = useCallback(async () => {
     const { ok, data } = await api("/api/auth/me");
     if (ok) {
-      setSession(data as SessionPayload);
+      setSession(normalizeSession(data));
       await loadCatalog();
     }
   }, [loadCatalog]);
@@ -1195,11 +1228,15 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
   // The app loads behind it; on repeat visits it is removed on mount while
   // still covering the screen, so there is never a flash either way.
   useEffect(() => {
-    if (sessionStorage.getItem("af-splash")) {
-      setSplash("gone");
-      return;
+    try {
+      if (sessionStorage.getItem("af-splash")) {
+        setSplash("gone");
+        return;
+      }
+      sessionStorage.setItem("af-splash", "1");
+    } catch {
+      /* storage blocked: play splash, never crash */
     }
-    sessionStorage.setItem("af-splash", "1");
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const leaveAt = reduced ? 550 : 2350;
     const t1 = setTimeout(() => setSplash("leaving"), leaveAt);
@@ -1229,7 +1266,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     (async () => {
       const { ok, data } = await api("/api/auth/me");
       if (ok) {
-        setSession(data as SessionPayload);
+        setSession(normalizeSession(data));
         await loadCatalog();
       }
       setAuthChecked(true);
@@ -1278,6 +1315,27 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     return () => clearInterval(t);
   }, [prefs, heroTitles.length, view]);
 
+  // Remote search (debounced). NOTE: this hook must stay above the
+  // !authChecked / !session early returns below — hooks after a conditional
+  // return change the hook count between signed-out and signed-in renders
+  // and crash React ("Rendered more hooks than during the previous render").
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setRemoteResults([]);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    const t = setTimeout(() => {
+      api(`/api/search?q=${encodeURIComponent(q)}`).then(({ ok, data }) => {
+        setSearching(false);
+        if (ok && Array.isArray(data.titles)) setRemoteResults(sanitizeTitles(data.titles));
+      });
+    }, 450);
+    return () => clearTimeout(t);
+  }, [query]);
+
   const savePrefs = useCallback(
     async (patch: Partial<Preferences> & { kidsPin?: string | null; pin?: string }): Promise<boolean> => {
       const { ok, data } = await api("/api/preferences", { method: "PUT", body: JSON.stringify(patch) });
@@ -1285,7 +1343,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
         toast(data.error ?? "Could not save settings.");
         return false;
       }
-      setSession((s) => (s ? { ...s, preferences: data.preferences as Preferences } : s));
+      setSession((s) => (s ? { ...s, preferences: { ...DEFAULT_PREFS, ...(data.preferences ?? {}) } } : s));
       if ("kidsMode" in patch || "maturityCap" in patch) await loadCatalog();
       return true;
     },
@@ -1546,23 +1604,6 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
       )}
     </main>
   );
-
-  useEffect(() => {
-    const q = query.trim();
-    if (q.length < 2) {
-      setRemoteResults([]);
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    const t = setTimeout(() => {
-      api(`/api/search?q=${encodeURIComponent(q)}`).then(({ ok, data }) => {
-        setSearching(false);
-        if (ok && Array.isArray(data.titles)) setRemoteResults(data.titles as Title[]);
-      });
-    }, 450);
-    return () => clearTimeout(t);
-  }, [query]);
 
   const searchResults = (() => {
     const q = query.trim().toLowerCase();
