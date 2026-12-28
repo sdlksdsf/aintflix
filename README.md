@@ -37,7 +37,7 @@ AintFlix is a cinematic catalog app for movies, series, and anime: Top 10 rows, 
 
 ## 🏗️ Architecture (summary)
 
-Next.js (App Router) + TypeScript, server components for catalog pages, route handlers under `src/app/api/*` for auth/catalog/history/lists/preferences. Data lives in Postgres (Neon/Supabase) when `DATABASE_URL` is set, with an in-memory store fallback for zero-config demos. Catalog comes from TMDB when keys are configured, otherwise a built-in seed catalog. Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Agent handoff: [docs/AGENT-HANDOFF.md](docs/AGENT-HANDOFF.md)
+Next.js (App Router) + TypeScript, server components for catalog pages, route handlers under `src/app/api/*` for auth/catalog/history/lists/preferences. Data lives in Postgres when `DATABASE_URL` is set, otherwise in a private Vercel Blob JSON document when `BLOB_READ_WRITE_TOKEN` is set (persistent across devices; whole-document writes, fine at small scale), otherwise an in-memory store for zero-config demos only — in-memory accounts do not survive across serverless instances, so production must use Blob or Postgres. Catalog comes from TMDB when keys are configured, otherwise a built-in seed catalog. Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Agent handoff: [docs/AGENT-HANDOFF.md](docs/AGENT-HANDOFF.md)
 
 ## 🚀 Quick start
 
@@ -68,7 +68,11 @@ The demo account is shared and may be reset — create your own account for pers
 
 Copy `.env.example` to `.env.local` for local development. Never commit real secrets.
 
-## 🗄️ Database setup (Neon or Supabase)
+## 🗄️ Database setup
+
+**Easiest (Vercel Blob):** Project → Storage → Create Database → Blob → **Private** → Connect to project. `BLOB_READ_WRITE_TOKEN` is added automatically; redeploy and verify `GET /api/health` shows `"database":"blob"`. Accounts, history, watchlists, ratings, lists, preferences and login-attempt lockouts then persist across devices. The whole DB is one private JSON document with serialized, ETag-guarded writes — ideal for small/medium audiences; switch to Postgres at scale.
+
+**Postgres upgrade (Neon or Supabase):**
 
 1. Create a free project at [neon.tech](https://neon.tech) or [supabase.com](https://supabase.com).
 2. Copy the Postgres connection string (use the pooled/serverless string on Neon; include `?sslmode=require` if offered).
@@ -93,7 +97,7 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 ## ▲ Deploy on Vercel
 
 1. Push this repo to GitHub and import it in [Vercel](https://vercel.com/new) (framework preset: Next.js, defaults are fine).
-2. Add environment variables: at minimum `DATABASE_URL` and `AUTH_SECRET`; add TMDB/Turnstile keys as above; set `NEXT_PUBLIC_REPO_URL` to the repo URL.
+2. Connect a private Vercel Blob store (Storage tab — sets `BLOB_READ_WRITE_TOKEN` automatically) for persistent accounts, or set `DATABASE_URL` for Postgres; set `AUTH_SECRET`; add TMDB/Turnstile keys as above; set `NEXT_PUBLIC_REPO_URL` to the repo URL.
 3. Deploy, then verify: home loads, demo login works, `/api/health` returns OK, age modes hide mature titles for a teen test account.
 4. Add your custom domain in Vercel → Settings → Domains, and add that domain to the Turnstile widget.
 

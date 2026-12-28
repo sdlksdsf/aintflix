@@ -28,8 +28,10 @@ export interface AttemptState {
   lockedUntil: string | null;
 }
 
-export function dbMode(): "postgres" | "memory" {
-  return process.env.DATABASE_URL ? "postgres" : "memory";
+export function dbMode(): "postgres" | "blob" | "memory" {
+  if (process.env.DATABASE_URL) return "postgres";
+  if (process.env.BLOB_READ_WRITE_TOKEN) return "blob";
+  return "memory";
 }
 
 export function emptyData(): UserData {
@@ -81,6 +83,115 @@ function mem(): MemDb {
     g.__aintflixMem = db;
   }
   return g.__aintflixMem;
+}
+
+
+// ---------- Vercel Blob backend ----------
+// One private JSON document holds the whole DB. Writes are serialized per
+// instance (mutex), always re-read fresh (useCache:false) before mutating,
+// and use ETag conditional writes (ifMatch) with one retry, so concurrent
+// instances cannot silently clobber each other. Reads use a <=2s cache.
+// Limitation: whole-document writes grow with user count — move to Postgres
+// (DATABASE_URL) when traffic/users grow.
+export interface DbDoc {
+  version: 1;
+  users: DbUser[];
+  data: Record<string, UserData>;
+  attempts: Record<string, AttemptState>;
+}
+const BLOB_PATH = "aintflix/db.json";
+
+export function seedDoc(): DbDoc {
+  const demo: DbUser = {
+    id: "demo-user", name: "Demo Viewer", email: "demo@aintflix.app",
+    passwordHash: bcrypt.hashSync("Demo1234!", 10),
+    dob: "1998-05-14", createdAt: new Date().toISOString(),
+  };
+  return { version: 1, users: [demo], data: { [demo.id]: demoData() }, attempts: {} };
+}
+export function parseDoc(text: string): DbDoc {
+  const raw = JSON.parse(text) as Partial<DbDoc>;
+  if (!raw || !Array.isArray(raw.users) || typeof raw.data !== "object" || raw.data === null) {
+    throw new Error("AintFlix blob DB document is malformed");
+  }
+  return { version: 1, users: raw.users, data: raw.data, attempts: raw.attempts ?? {} };
+}
+export function serializeDoc(doc: DbDoc): string { return JSON.stringify(doc); }
+
+const gb = globalThis as unknown as {
+  __aintflixBlobCache?: { doc: DbDoc; etag: string | null; at: number };
+  __aintflixBlobQueue?: Promise<unknown>;
+};
+
+async function blobReadFresh(): Promise<{ doc: DbDoc; etag: string | null }> {
+  const { get } = await import("@vercel/blob");
+  let result;
+  try {
+    result = await get(BLOB_PATH, { access: "private", useCache: false });
+  } catch (err) {
+    // Real failure (auth/network/service): never fall through to creating an
+    // empty DB, which would overwrite existing accounts.
+    console.error("[AintFlix] Blob DB read failed:", err instanceof Error ? err.message : err);
+    throw err;
+  }
+  if (!result || result.statusCode !== 200 || !result.stream) {
+    // Not found: first run — create + seed.
+    const doc = seedDoc();
+    const { put } = await import("@vercel/blob");
+    try {
+      const written = await put(BLOB_PATH, serializeDoc(doc), {
+        access: "private", contentType: "application/json", addRandomSuffix: false, allowOverwrite: false,
+      });
+      gb.__aintflixBlobCache = { doc, etag: written.etag ?? null, at: Date.now() };
+      return { doc, etag: written.etag ?? null };
+    } catch {
+      // Another instance created it first — read theirs.
+      const again = await get(BLOB_PATH, { access: "private", useCache: false });
+      if (again && again.statusCode === 200 && again.stream) {
+        const doc2 = parseDoc(await new Response(again.stream).text());
+        gb.__aintflixBlobCache = { doc: doc2, etag: again.blob.etag, at: Date.now() };
+        return { doc: doc2, etag: again.blob.etag };
+      }
+      throw new Error("AintFlix blob DB could not be created or read");
+    }
+  }
+  const doc = parseDoc(await new Response(result.stream).text());
+  gb.__aintflixBlobCache = { doc, etag: result.blob.etag, at: Date.now() };
+  return { doc, etag: result.blob.etag };
+}
+
+async function blobDoc(): Promise<DbDoc> {
+  const c = gb.__aintflixBlobCache;
+  if (c && Date.now() - c.at < 2000) return structuredClone(c.doc);
+  return structuredClone((await blobReadFresh()).doc);
+}
+
+/** Serialized read-modify-write with ETag guard + one retry on conflict. */
+async function blobMutate(fn: (doc: DbDoc) => void): Promise<void> {
+  const run = async () => {
+    const { put, BlobPreconditionFailedError } = await import("@vercel/blob");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { doc, etag } = await blobReadFresh();
+      const next = structuredClone(doc);
+      fn(next);
+      try {
+        const written = await put(BLOB_PATH, serializeDoc(next), {
+          access: "private", contentType: "application/json", addRandomSuffix: false,
+          allowOverwrite: true, ...(etag ? { ifMatch: etag } : {}),
+        });
+        gb.__aintflixBlobCache = { doc: next, etag: written.etag ?? null, at: Date.now() };
+        return;
+      } catch (err) {
+        if (err instanceof BlobPreconditionFailedError && attempt === 0) continue; // re-read + retry once
+        console.error("[AintFlix] Blob DB write failed:", err instanceof Error ? err.message : err);
+        throw err;
+      }
+    }
+  };
+  const prev = gb.__aintflixBlobQueue ?? Promise.resolve();
+  const next = prev.then(run, run);
+  gb.__aintflixBlobQueue = next.catch(() => undefined);
+  return next;
 }
 
 // ---------- Postgres backend ----------
@@ -147,6 +258,7 @@ function rowToUser(r: Record<string, unknown>): DbUser {
 // ---------- Public interface ----------
 export async function getUserByEmail(email: string): Promise<DbUser | null> {
   const e = email.trim().toLowerCase();
+  if (dbMode() === "blob") return (await blobDoc()).users.find((u) => u.email === e) ?? null;
   if (dbMode() === "memory") {
     const id = mem().byEmail.get(e);
     return id ? mem().users.get(id) ?? null : null;
@@ -157,6 +269,7 @@ export async function getUserByEmail(email: string): Promise<DbUser | null> {
 }
 
 export async function getUserById(id: string): Promise<DbUser | null> {
+  if (dbMode() === "blob") return (await blobDoc()).users.find((u) => u.id === id) ?? null;
   if (dbMode() === "memory") return mem().users.get(id) ?? null;
   const p = await pool();
   const { rows } = await p.query("SELECT * FROM users WHERE id=$1", [id]);
@@ -164,6 +277,13 @@ export async function getUserById(id: string): Promise<DbUser | null> {
 }
 
 export async function createUser(u: DbUser): Promise<void> {
+  if (dbMode() === "blob") {
+    await blobMutate((doc) => {
+      if (!doc.users.some((x) => x.email === u.email)) doc.users.push(u);
+      if (!doc.data[u.id]) doc.data[u.id] = emptyData();
+    });
+    return;
+  }
   if (dbMode() === "memory") {
     mem().users.set(u.id, u);
     mem().byEmail.set(u.email, u.id);
@@ -180,6 +300,10 @@ export async function updateUser(
   id: string,
   patch: Partial<Pick<DbUser, "name" | "dob" | "passwordHash">>,
 ): Promise<void> {
+  if (dbMode() === "blob") {
+    await blobMutate((doc) => { const u = doc.users.find((x) => x.id === id); if (u) Object.assign(u, patch); });
+    return;
+  }
   if (dbMode() === "memory") {
     const u = mem().users.get(id);
     if (u) Object.assign(u, patch);
@@ -193,6 +317,10 @@ export async function updateUser(
 }
 
 export async function deleteUser(id: string): Promise<void> {
+  if (dbMode() === "blob") {
+    await blobMutate((doc) => { doc.users = doc.users.filter((u) => u.id !== id); delete doc.data[id]; });
+    return;
+  }
   if (dbMode() === "memory") {
     const u = mem().users.get(id);
     if (u) mem().byEmail.delete(u.email);
@@ -205,6 +333,12 @@ export async function deleteUser(id: string): Promise<void> {
 }
 
 export async function getUserData(id: string): Promise<UserData> {
+  if (dbMode() === "blob") {
+    const doc = await blobDoc();
+    const d = doc.data[id];
+    if (!d) return id === "demo-user" ? demoData() : emptyData();
+    return { ...emptyData(), ...d, preferences: { ...DEFAULT_PREFS, ...(d.preferences ?? {}) } };
+  }
   if (dbMode() === "memory") {
     if (!mem().data.has(id)) mem().data.set(id, emptyData());
     return structuredClone(mem().data.get(id)!);
@@ -227,6 +361,13 @@ export async function getUserData(id: string): Promise<UserData> {
 }
 
 export async function saveUserData(id: string, patch: Partial<UserData>): Promise<void> {
+  if (dbMode() === "blob") {
+    await blobMutate((doc) => {
+      const cur = doc.data[id] ?? emptyData();
+      doc.data[id] = { ...cur, ...structuredClone(patch) };
+    });
+    return;
+  }
   if (dbMode() === "memory") {
     const cur = mem().data.get(id) ?? emptyData();
     mem().data.set(id, { ...cur, ...structuredClone(patch) });
@@ -245,6 +386,7 @@ export async function saveUserData(id: string, patch: Partial<UserData>): Promis
 }
 
 export async function getAttempts(key: string): Promise<AttemptState> {
+  if (dbMode() === "blob") return (await blobDoc()).attempts[key] ?? { count: 0, lockedUntil: null };
   if (dbMode() === "memory") return mem().attempts.get(key) ?? { count: 0, lockedUntil: null };
   const p = await pool();
   const { rows } = await p.query("SELECT count, locked_until FROM login_attempts WHERE key=$1", [key]);
@@ -256,6 +398,7 @@ export async function getAttempts(key: string): Promise<AttemptState> {
 }
 
 export async function setAttempts(key: string, state: AttemptState): Promise<void> {
+  if (dbMode() === "blob") { await blobMutate((doc) => { doc.attempts[key] = state; }); return; }
   if (dbMode() === "memory") {
     mem().attempts.set(key, state);
     return;

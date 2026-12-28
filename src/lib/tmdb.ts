@@ -119,16 +119,16 @@ function catalogPlan(): { path: string; kind: "movie" | "tv" }[] {
   const plan: { path: string; kind: "movie" | "tv" }[] = [];
   const add = (paths: string[], kind: "movie" | "tv") => paths.forEach((path) => plan.push({ path, kind }));
   add(["/trending/movie/week"], "movie");
-  add(pages("/movie/popular", 1, 8), "movie");
-  add(pages("/movie/top_rated", 1, 6), "movie");
+  add(pages("/movie/popular", 1, 11), "movie");
+  add(pages("/movie/top_rated", 1, 8), "movie");
   add(pages("/movie/now_playing", 1, 2), "movie");
   add(["/movie/upcoming?page=1"], "movie");
   for (const g of [28, 35, 18, 27, 10749, 878, 10751, 16]) {
     add(pages(`/discover/movie?with_genres=${g}&sort_by=popularity.desc&vote_count.gte=50`, 1, 2), "movie");
   }
   add(["/trending/tv/week"], "tv");
-  add(pages("/tv/popular", 1, 8), "tv");
-  add(pages("/tv/top_rated", 1, 6), "tv");
+  add(pages("/tv/popular", 1, 11), "tv");
+  add(pages("/tv/top_rated", 1, 8), "tv");
   add(["/tv/airing_today?page=1", "/tv/on_the_air?page=1"], "tv");
   for (const g of [18, 35, 10765, 80, 10762, 10751]) {
     add(pages(`/discover/tv?with_genres=${g}&sort_by=popularity.desc&vote_count.gte=30`, 1, 2), "tv");

@@ -993,7 +993,7 @@ function Settings({
       <section className="panel">
         <h2>Connection status</h2>
         <p className="panel-sub">
-          Database: <b>{session.dbMode === "postgres" ? "Postgres connected — accounts sync across devices" : "In-memory demo mode"}</b>
+          Database: <b>{session.dbMode === "postgres" ? "Postgres connected — accounts sync across devices" : session.dbMode === "blob" ? "Persistent cloud storage — your account, history and lists sync across all your devices" : "In-memory demo mode (accounts do not persist)"}</b>
           <br />
           Catalog: <b>{session.catalogMode === "tmdb" ? "TMDB (live posters, backdrops & trailers)" : "Built-in seed catalog"}</b>
           <br />
@@ -1001,10 +1001,9 @@ function Settings({
         </p>
         {session.dbMode === "memory" && (
           <p className="panel-sub">
-            To make accounts permanent and cross-device, create a free Postgres database (Neon or Supabase), then set{" "}
-            <code>DATABASE_URL</code> and <code>AUTH_SECRET</code> in your hosting environment variables and redeploy.
-            Tables are created automatically. Set <code>TMDB_API_KEY</code> for the live TMDB catalog with real artwork
-            and official trailers.
+            To make accounts permanent and cross-device, connect a Vercel Blob store (sets{" "}
+            <code>BLOB_READ_WRITE_TOKEN</code> automatically) or create a free Postgres database (Neon or Supabase) and set{" "}
+            <code>DATABASE_URL</code> in your hosting environment variables, then redeploy. Postgres is recommended at scale.
           </p>
         )}
       </section>

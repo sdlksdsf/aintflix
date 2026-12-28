@@ -126,7 +126,7 @@ export interface SessionPayload {
   watchlist: string[];
   ratings: Record<string, RatingValue>;
   lists: CustomList[];
-  dbMode: "postgres" | "memory";
+  dbMode: "postgres" | "blob" | "memory";
   catalogMode: "tmdb" | "seed";
   turnstileSiteKey: string | null;
 }
