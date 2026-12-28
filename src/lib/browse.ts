@@ -194,9 +194,12 @@ const qs = (parts: [string, string | number | undefined][]): string =>
 /** Discover path for one kind, or null when the genre is unmappable there
  *  (e.g. Horror on TV). Callers drop nulls; if every kind drops, the
  *  result is a legitimate empty page (totalResults 0), not an error. */
+const isoDate = (d: Date): string =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
 function discoverPath(
   kind: TmdbKind, params: BrowseParams, mode: AgeMode, page: number,
-  bucketYear?: number | null,
+  bucketYear?: number | null, now: Date = new Date(),
 ): string | null {
   // bucketYear undefined = use params.year; number = that year bucket;
   // null = pre-1950 bucket (date lte 1949-12-31).
@@ -234,6 +237,15 @@ function discoverPath(
   }
 
   const adultSection = params.type === "adult";
+  // Browse shows released titles only: cap discover at today so unreleased
+  // titles (however popular) never top the grid. An explicit future year=
+  // is the user asking for upcoming titles, so it skips the ceiling.
+  // Search endpoints are untouched — upcoming titles stay findable by name.
+  const explicitFutureYear =
+    bucketYear === undefined && params.year !== null && params.year > now.getFullYear();
+  const dateCeiling = bucketYear === null
+    ? "1949-12-31"
+    : explicitFutureYear ? undefined : isoDate(now);
   return `/discover/${kind}?${qs([
     ["sort_by", sortByFor(params.sort, kind)],
     ["with_genres", withGenres],
@@ -245,8 +257,8 @@ function discoverPath(
     ["certification.gte", adultSection ? "R" : undefined],
     ["primary_release_year", kind === "movie" && year ? year : undefined],
     ["first_air_date_year", kind === "tv" && year ? year : undefined],
-    ["primary_release_date.lte", kind === "movie" && bucketYear === null ? "1949-12-31" : undefined],
-    ["first_air_date.lte", kind === "tv" && bucketYear === null ? "1949-12-31" : undefined],
+    ["primary_release_date.lte", kind === "movie" ? dateCeiling : undefined],
+    ["first_air_date.lte", kind === "tv" ? dateCeiling : undefined],
     // Vote floors keep rating/year sorts from surfacing junk/unreleased rows.
     ["vote_count.gte", params.sort === "rating" ? 50 : params.sort === "year" ? 10 : undefined],
     ["include_adult", !kids && mode === "adult" ? "true" : "false"],
@@ -277,6 +289,7 @@ function searchPath(
  */
 export function browsePlan(
   params: BrowseParams, mode: AgeMode, page: number = params.page,
+  now: Date = new Date(),
 ): BrowseRequest[] {
   if (params.type === "adult" && mode !== "adult") return [];
   if (params.query) {
@@ -287,7 +300,7 @@ export function browsePlan(
   }
   const plan: BrowseRequest[] = [];
   for (const kind of kindsFor(params)) {
-    const path = discoverPath(kind, params, mode, page);
+    const path = discoverPath(kind, params, mode, page, undefined, now);
     if (path) plan.push({ path, kind });
   }
   return plan;
@@ -305,7 +318,9 @@ export function searchPlan(q: string, page: number, mode: AgeMode): BrowseReques
 /* ---------------- Year-partitioned deep paging ----------------
  * TMDB discover caps a single query at page 500 / ~10k results, so one
  * query can never page the whole catalog. Partitioning by release /
- * first-air year (currentYear+1 down to 1950, plus a pre-1950 bucket)
+ * first-air year (current year down to 1950, plus a pre-1950 bucket;
+ * discover queries are capped at today, so unreleased titles in the
+ * current-year bucket never surface)
  * makes each bucket its own query: totalResults/totalPages are the sums
  * of TMDB's own per-bucket totals (never invented; a year with >10k
  * titles still undercounts at TMDB's cap), and a global page maps to
@@ -332,7 +347,7 @@ export const FIRST_BUCKET_YEAR = 1950;
 
 export function bucketYears(now: Date = new Date()): (number | null)[] {
   const years: (number | null)[] = [];
-  for (let y = now.getFullYear() + 1; y >= FIRST_BUCKET_YEAR; y--) years.push(y);
+  for (let y = now.getFullYear(); y >= FIRST_BUCKET_YEAR; y--) years.push(y);
   years.push(null); // pre-1950
   return years;
 }
@@ -350,9 +365,10 @@ export function bucketSpecs(params: BrowseParams, now: Date = new Date()): Bucke
 /** Discover request for one bucket page, or null when unmappable. */
 export function bucketRequest(
   params: BrowseParams, mode: AgeMode, spec: BucketSpec, pageInBucket: number,
+  now: Date = new Date(),
 ): BrowseRequest | null {
   if (params.type === "adult" && mode !== "adult") return null;
-  const path = discoverPath(spec.kind, params, mode, pageInBucket, spec.year);
+  const path = discoverPath(spec.kind, params, mode, pageInBucket, spec.year, now);
   return path ? { path, kind: spec.kind } : null;
 }
 

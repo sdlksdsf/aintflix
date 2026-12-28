@@ -153,42 +153,74 @@ ok("query uses search endpoints, year per kind, genre/sort ignored", () => {
 
 
 /* ---- year-partitioned deep paging ---- */
-ok("bucket years: next year down to 1950 + pre-1950, kinds interleaved", () => {
-  const years = bucketYears(new Date("2026-06-15T00:00:00Z"));
-  assert.equal(years[0], 2027);
+ok("bucket years: current year down to 1950 + pre-1950, kinds interleaved", () => {
+  const years = bucketYears(new Date(2026, 5, 15));
+  assert.equal(years[0], 2026); // never next year: no unreleased bucket on top
   assert.equal(years[years.length - 2], 1950);
   assert.equal(years[years.length - 1], null);
-  assert.equal(years.length, 2027 - 1950 + 2);
-  const movie = bucketSpecs(parseBrowseParams(sp("type=movie")), new Date("2026-06-15T00:00:00Z"));
+  assert.equal(years.length, 2026 - 1950 + 2);
+  const movie = bucketSpecs(parseBrowseParams(sp("type=movie")), new Date(2026, 5, 15));
   assert.equal(movie.length, years.length);
   assert.ok(movie.every((b) => b.kind === "movie"));
-  const all = bucketSpecs(parseBrowseParams(sp("type=all")), new Date("2026-06-15T00:00:00Z"));
+  const all = bucketSpecs(parseBrowseParams(sp("type=all")), new Date(2026, 5, 15));
   assert.equal(all.length, years.length * 2);
   assert.deepEqual(all.slice(0, 4).map((b) => `${b.kind}:${b.year}`),
-    ["movie:2027", "tv:2027", "movie:2026", "tv:2026"]);
+    ["movie:2026", "tv:2026", "movie:2025", "tv:2025"]);
   assert.equal(bucketSpecs(parseBrowseParams(sp("type=anime&format=film")))[0].kind, "movie");
 });
 
 ok("bucket request: year filter per kind, pre-1950 date cap, genre kept", () => {
+  const now = new Date(2026, 5, 15);
   const params = parseBrowseParams(sp("type=movie&genre=Action&sort=rating"));
-  const req = bucketRequest(params, "adult", { kind: "movie", year: 1999 }, 7);
+  const req = bucketRequest(params, "adult", { kind: "movie", year: 1999 }, 7, now);
   assert.match(req.path, /primary_release_year=1999/);
+  assert.match(req.path, /primary_release_date\.lte=2026-06-15/);
   assert.match(req.path, /with_genres=28/);
   assert.match(req.path, /page=7/);
-  const tv = bucketRequest(parseBrowseParams(sp("type=series")), "adult", { kind: "tv", year: 2008 }, 1);
+  const tv = bucketRequest(parseBrowseParams(sp("type=series")), "adult", { kind: "tv", year: 2008 }, 1, now);
   assert.match(tv.path, /first_air_date_year=2008/);
-  const oldMovie = bucketRequest(params, "adult", { kind: "movie", year: null }, 1);
+  assert.match(tv.path, /first_air_date\.lte=2026-06-15/);
+  const oldMovie = bucketRequest(params, "adult", { kind: "movie", year: null }, 1, now);
   assert.match(oldMovie.path, /primary_release_date\.lte=1949-12-31/);
-  assert.doesNotMatch(oldMovie.path, /primary_release_year/);
-  const oldTv = bucketRequest(parseBrowseParams(sp("type=series")), "adult", { kind: "tv", year: null }, 1);
+  assert.doesNotMatch(oldMovie.path, /primary_release_year|2026-06-15/);
+  const oldTv = bucketRequest(parseBrowseParams(sp("type=series")), "adult", { kind: "tv", year: null }, 1, now);
   assert.match(oldTv.path, /first_air_date\.lte=1949-12-31/);
   // Unmappable genre / adult-for-teen buckets drop out.
   assert.equal(bucketRequest(parseBrowseParams(sp("type=series&genre=Horror")), "adult", { kind: "tv", year: 2020 }, 1), null);
   assert.equal(bucketRequest(parseBrowseParams(sp("type=adult")), "teen", { kind: "movie", year: 2020 }, 1), null);
   // Kids guardrails survive into buckets.
-  const kids = bucketRequest(parseBrowseParams(sp("type=kids")), "adult", { kind: "tv", year: 2024 }, 1);
+  const kids = bucketRequest(parseBrowseParams(sp("type=kids")), "adult", { kind: "tv", year: 2024 }, 1, now);
   assert.match(kids.path, /with_genres=10762\|10751/);
   assert.match(kids.path, /first_air_date_year=2024/);
+  assert.match(kids.path, /first_air_date\.lte=2026-06-15/);
+});
+
+ok("release ceiling: browse capped at today, explicit future year + search exempt", () => {
+  const now = new Date(2026, 5, 15);
+  const at = (s, mode = "adult") => browsePlan(parseBrowseParams(sp(s)), mode, 1, now).map((r) => r.path);
+  // Single-query browse, every type: movie/TV ceiling param per kind.
+  assert.match(at("type=movie")[0], /primary_release_date\.lte=2026-06-15/);
+  assert.match(at("type=series")[0], /first_air_date\.lte=2026-06-15/);
+  assert.match(at("type=adult")[0], /primary_release_date\.lte=2026-06-15/);
+  assert.match(at("type=anime")[0], /first_air_date\.lte=2026-06-15/);
+  assert.match(at("type=anime&format=film")[0], /primary_release_date\.lte=2026-06-15/);
+  for (const p of at("type=kids")) assert.match(p, /_date\.lte=2026-06-15/);
+  for (const p of at("type=all")) assert.match(p, /_date\.lte=2026-06-15/);
+  // Explicit current/past year keeps the ceiling (current year = released only).
+  assert.match(at("type=movie&year=2026")[0], /primary_release_year=2026.*primary_release_date\.lte=2026-06-15|primary_release_date\.lte=2026-06-15.*primary_release_year=2026/);
+  assert.match(at("type=series&year=2020")[0], /first_air_date\.lte=2026-06-15/);
+  // Explicit future year = user asked for upcoming: no ceiling.
+  const future = at("type=movie&year=2027")[0];
+  assert.match(future, /primary_release_year=2027/);
+  assert.doesNotMatch(future, /\.lte=/);
+  assert.doesNotMatch(at("type=series&year=2028")[0], /\.lte=/);
+  // Search keeps upcoming titles findable by name: no ceiling anywhere.
+  assert.doesNotMatch(at("type=movie&query=avengers")[0], /\.lte=/);
+  assert.doesNotMatch(searchPlan("avengers", 1, "adult").path, /\.lte=/);
+  // Current-year deep bucket is capped too (unreleased later this year excluded).
+  const bucket = bucketRequest(parseBrowseParams(sp("type=movie")), "adult", { kind: "movie", year: 2026 }, 1, now);
+  assert.match(bucket.path, /primary_release_year=2026/);
+  assert.match(bucket.path, /primary_release_date\.lte=2026-06-15/);
 });
 
 ok("bucket totals + global page mapping incl. boundaries/empty buckets", () => {
