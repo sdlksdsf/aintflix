@@ -128,5 +128,6 @@ export interface SessionPayload {
   lists: CustomList[];
   dbMode: "postgres" | "blob" | "memory";
   catalogMode: "tmdb" | "seed";
+  emailMode: "resend" | "not-configured";
   turnstileSiteKey: string | null;
 }

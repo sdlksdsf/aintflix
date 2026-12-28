@@ -5,6 +5,8 @@
 import bcrypt from "bcryptjs";
 import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type WatchEntry } from "./types";
 import { SEED_CATALOG } from "./catalog";
+import { normalizeEtag } from "./blob-etag";
+export { normalizeEtag } from "./blob-etag";
 
 export interface DbUser {
   id: string;
@@ -13,6 +15,14 @@ export interface DbUser {
   passwordHash: string;
   dob: string;
   createdAt: string;
+  /** Absent on pre-verification records = grandfathered verified. */
+  emailVerified?: boolean;
+  verificationTokenHash?: string | null;
+  verificationExpiresAt?: string | null;
+  verificationSentAt?: string | null;
+}
+export function normalizeUser(u: DbUser): DbUser {
+  return { ...u, emailVerified: u.emailVerified ?? true };
 }
 
 export interface UserData {
@@ -75,7 +85,7 @@ function mem(): MemDb {
       email: "demo@aintflix.app",
       passwordHash: bcrypt.hashSync("Demo1234!", 10),
       dob: "1998-05-14",
-      createdAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(), emailVerified: true,
     };
     db.users.set(demo.id, demo);
     db.byEmail.set(demo.email, demo.id);
@@ -105,7 +115,7 @@ export function seedDoc(): DbDoc {
   const demo: DbUser = {
     id: "demo-user", name: "Demo Viewer", email: "demo@aintflix.app",
     passwordHash: bcrypt.hashSync("Demo1234!", 10),
-    dob: "1998-05-14", createdAt: new Date().toISOString(),
+    dob: "1998-05-14", createdAt: new Date().toISOString(), emailVerified: true,
   };
   return { version: 1, users: [demo], data: { [demo.id]: demoData() }, attempts: {} };
 }
@@ -114,7 +124,7 @@ export function parseDoc(text: string): DbDoc {
   if (!raw || !Array.isArray(raw.users) || typeof raw.data !== "object" || raw.data === null) {
     throw new Error("AintFlix blob DB document is malformed");
   }
-  return { version: 1, users: raw.users, data: raw.data, attempts: raw.attempts ?? {} };
+  return { version: 1, users: raw.users.map(normalizeUser), data: raw.data, attempts: raw.attempts ?? {} };
 }
 export function serializeDoc(doc: DbDoc): string { return JSON.stringify(doc); }
 
@@ -166,25 +176,46 @@ async function blobDoc(): Promise<DbDoc> {
   return structuredClone((await blobReadFresh()).doc);
 }
 
-/** Serialized read-modify-write with ETag guard + one retry on conflict. */
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Serialized read-modify-write. Conditional (ifMatch) writes retry up to 4x
+ * with fresh re-read + mutation re-applied; if the precondition still fails
+ * (ETag format/race), fall back to an unconditional overwrite of the
+ * fresh-read+mutated doc rather than 500-ing the user at this scale.
+ */
 async function blobMutate(fn: (doc: DbDoc) => void): Promise<void> {
   const run = async () => {
     const { put, BlobPreconditionFailedError } = await import("@vercel/blob");
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const isPrecondition = (err: unknown) =>
+      err instanceof BlobPreconditionFailedError ||
+      /precondition|etag mismatch/i.test(err instanceof Error ? err.message : String(err));
+    for (let attempt = 0; attempt < 4; attempt++) {
       const { doc, etag } = await blobReadFresh();
       const next = structuredClone(doc);
       fn(next);
+      const bare = normalizeEtag(etag);
       try {
         const written = await put(BLOB_PATH, serializeDoc(next), {
           access: "private", contentType: "application/json", addRandomSuffix: false,
-          allowOverwrite: true, ...(etag ? { ifMatch: etag } : {}),
+          allowOverwrite: true, ...(bare ? { ifMatch: bare } : {}),
         });
         gb.__aintflixBlobCache = { doc: next, etag: written.etag ?? null, at: Date.now() };
         return;
       } catch (err) {
-        if (err instanceof BlobPreconditionFailedError && attempt === 0) continue; // re-read + retry once
-        console.error("[AintFlix] Blob DB write failed:", err instanceof Error ? err.message : err);
-        throw err;
+        if (!isPrecondition(err)) {
+          console.error("[AintFlix] Blob DB write failed:", err instanceof Error ? err.message : err);
+          throw err;
+        }
+        if (attempt < 3) { await sleep(120 * (attempt + 1) + Math.random() * 120); continue; }
+        console.warn("[AintFlix] Blob DB ETag precondition kept failing; unconditional overwrite fallback.");
+        const fresh = structuredClone((await blobReadFresh()).doc);
+        fn(fresh);
+        const written = await put(BLOB_PATH, serializeDoc(fresh), {
+          access: "private", contentType: "application/json", addRandomSuffix: false, allowOverwrite: true,
+        });
+        gb.__aintflixBlobCache = { doc: fresh, etag: written.etag ?? null, at: Date.now() };
+        return;
       }
     }
   };
@@ -213,7 +244,12 @@ async function pool(): Promise<PgPool> {
       const p = gp.__aintflixPool!;
       await p.query(`
         CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL, dob DATE NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+          password_hash TEXT NOT NULL, dob DATE NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), email_verified BOOLEAN NOT NULL DEFAULT true,
+          verification_token_hash TEXT, verification_expires_at TIMESTAMPTZ, verification_sent_at TIMESTAMPTZ);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT true;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_token_hash TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_expires_at TIMESTAMPTZ;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_sent_at TIMESTAMPTZ;
         CREATE TABLE IF NOT EXISTS watch_history (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '[]'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
         CREATE TABLE IF NOT EXISTS watchlist (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '[]'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
         CREATE TABLE IF NOT EXISTS ratings (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
@@ -224,7 +260,7 @@ async function pool(): Promise<PgPool> {
       // Seed demo account once so a fresh production DB is instantly explorable.
       const demoHash = bcrypt.hashSync("Demo1234!", 10);
       await p.query(
-        `INSERT INTO users (id,name,email,password_hash,dob) VALUES ('demo-user','Demo Viewer','demo@aintflix.app',$1,'1998-05-14')
+        `INSERT INTO users (id,name,email,password_hash,dob,email_verified) VALUES ('demo-user','Demo Viewer','demo@aintflix.app',$1,'1998-05-14',true)
          ON CONFLICT (email) DO NOTHING`,
         [demoHash],
       );
@@ -252,16 +288,20 @@ function rowToUser(r: Record<string, unknown>): DbUser {
     passwordHash: String(r.password_hash),
     dob,
     createdAt: created,
+    emailVerified: r.email_verified === undefined || r.email_verified === null ? true : Boolean(r.email_verified),
+    verificationTokenHash: r.verification_token_hash ? String(r.verification_token_hash) : null,
+    verificationExpiresAt: r.verification_expires_at ? new Date(r.verification_expires_at as string).toISOString() : null,
+    verificationSentAt: r.verification_sent_at ? new Date(r.verification_sent_at as string).toISOString() : null,
   };
 }
 
 // ---------- Public interface ----------
 export async function getUserByEmail(email: string): Promise<DbUser | null> {
   const e = email.trim().toLowerCase();
-  if (dbMode() === "blob") return (await blobDoc()).users.find((u) => u.email === e) ?? null;
+  if (dbMode() === "blob") { const u = (await blobDoc()).users.find((x) => x.email === e); return u ? normalizeUser(u) : null; }
   if (dbMode() === "memory") {
     const id = mem().byEmail.get(e);
-    return id ? mem().users.get(id) ?? null : null;
+    const u = id ? mem().users.get(id) : undefined; return u ? normalizeUser(u) : null;
   }
   const p = await pool();
   const { rows } = await p.query("SELECT * FROM users WHERE email=$1", [e]);
@@ -269,8 +309,8 @@ export async function getUserByEmail(email: string): Promise<DbUser | null> {
 }
 
 export async function getUserById(id: string): Promise<DbUser | null> {
-  if (dbMode() === "blob") return (await blobDoc()).users.find((u) => u.id === id) ?? null;
-  if (dbMode() === "memory") return mem().users.get(id) ?? null;
+  if (dbMode() === "blob") { const u = (await blobDoc()).users.find((x) => x.id === id); return u ? normalizeUser(u) : null; }
+  if (dbMode() === "memory") { const u = mem().users.get(id); return u ? normalizeUser(u) : null; }
   const p = await pool();
   const { rows } = await p.query("SELECT * FROM users WHERE id=$1", [id]);
   return rows[0] ? rowToUser(rows[0]) : null;
@@ -291,14 +331,16 @@ export async function createUser(u: DbUser): Promise<void> {
     return;
   }
   const p = await pool();
-  await p.query("INSERT INTO users (id,name,email,password_hash,dob,created_at) VALUES ($1,$2,$3,$4,$5,$6)", [
-    u.id, u.name, u.email, u.passwordHash, u.dob, u.createdAt,
-  ]);
+  await p.query(
+    "INSERT INTO users (id,name,email,password_hash,dob,created_at,email_verified,verification_token_hash,verification_expires_at,verification_sent_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    [u.id, u.name, u.email, u.passwordHash, u.dob, u.createdAt, u.emailVerified ?? true,
+     u.verificationTokenHash ?? null, u.verificationExpiresAt ?? null, u.verificationSentAt ?? null],
+  );
 }
 
 export async function updateUser(
   id: string,
-  patch: Partial<Pick<DbUser, "name" | "dob" | "passwordHash">>,
+  patch: Partial<Pick<DbUser, "name" | "dob" | "passwordHash" | "emailVerified" | "verificationTokenHash" | "verificationExpiresAt" | "verificationSentAt">>,
 ): Promise<void> {
   if (dbMode() === "blob") {
     await blobMutate((doc) => { const u = doc.users.find((x) => x.id === id); if (u) Object.assign(u, patch); });
@@ -314,6 +356,14 @@ export async function updateUser(
   if (patch.dob !== undefined) await p.query("UPDATE users SET dob=$1 WHERE id=$2", [patch.dob, id]);
   if (patch.passwordHash !== undefined)
     await p.query("UPDATE users SET password_hash=$1 WHERE id=$2", [patch.passwordHash, id]);
+  if (patch.emailVerified !== undefined)
+    await p.query("UPDATE users SET email_verified=$1 WHERE id=$2", [patch.emailVerified, id]);
+  if (patch.verificationTokenHash !== undefined)
+    await p.query("UPDATE users SET verification_token_hash=$1 WHERE id=$2", [patch.verificationTokenHash, id]);
+  if (patch.verificationExpiresAt !== undefined)
+    await p.query("UPDATE users SET verification_expires_at=$1 WHERE id=$2", [patch.verificationExpiresAt, id]);
+  if (patch.verificationSentAt !== undefined)
+    await p.query("UPDATE users SET verification_sent_at=$1 WHERE id=$2", [patch.verificationSentAt, id]);
 }
 
 export async function deleteUser(id: string): Promise<void> {
@@ -385,6 +435,21 @@ export async function saveUserData(id: string, patch: Partial<UserData>): Promis
   }
 }
 
+export async function getUserByVerificationTokenHash(hash: string): Promise<DbUser | null> {
+  if (!hash) return null;
+  if (dbMode() === "blob") {
+    const u = (await blobDoc()).users.find((x) => x.verificationTokenHash === hash);
+    return u ? normalizeUser(u) : null;
+  }
+  if (dbMode() === "memory") {
+    const u = [...mem().users.values()].find((x) => x.verificationTokenHash === hash);
+    return u ? normalizeUser(u) : null;
+  }
+  const p = await pool();
+  const { rows } = await p.query("SELECT * FROM users WHERE verification_token_hash=$1", [hash]);
+  return rows[0] ? rowToUser(rows[0]) : null;
+}
+
 export async function getAttempts(key: string): Promise<AttemptState> {
   if (dbMode() === "blob") return (await blobDoc()).attempts[key] ?? { count: 0, lockedUntil: null };
   if (dbMode() === "memory") return mem().attempts.get(key) ?? { count: 0, lockedUntil: null };
@@ -398,6 +463,11 @@ export async function getAttempts(key: string): Promise<AttemptState> {
 }
 
 export async function setAttempts(key: string, state: AttemptState): Promise<void> {
+  // Best-effort: recording attempts must never fail login/signup.
+  try { await setAttemptsInner(key, state); }
+  catch (err) { console.warn("[AintFlix] Could not record login attempts:", err instanceof Error ? err.message : err); }
+}
+async function setAttemptsInner(key: string, state: AttemptState): Promise<void> {
   if (dbMode() === "blob") { await blobMutate((doc) => { doc.attempts[key] = state; }); return; }
   if (dbMode() === "memory") {
     mem().attempts.set(key, state);

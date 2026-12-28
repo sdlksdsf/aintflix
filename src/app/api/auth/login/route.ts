@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import { clientIp, isEmail, rateLimit, setSessionCookie, sessionPayload, verifyHuman } from "@/lib/auth";
 import { getAttempts, getUserByEmail, setAttempts } from "@/lib/store";
 import { err, readJson } from "@/lib/api";
+import { emailConfigured } from "@/lib/email";
 
 export const dynamic = "force-dynamic";
 const MAX_FAILURES = 5;
@@ -35,6 +36,13 @@ export async function POST(req: Request) {
     return err(`Invalid email or password. ${MAX_FAILURES - count} attempt${MAX_FAILURES - count === 1 ? "" : "s"} remaining before lockout.`, 401);
   }
 
+  if (emailConfigured() && user.emailVerified === false) {
+    await setAttempts(key, { count: 0, lockedUntil: null });
+    return err("Please verify your email before signing in. Check your inbox, or resend the verification email.", 403, {
+      code: "email_unverified",
+      email,
+    });
+  }
   await setAttempts(key, { count: 0, lockedUntil: null });
   await setSessionCookie(user.id);
   return NextResponse.json(await sessionPayload(user));

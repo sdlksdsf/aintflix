@@ -182,6 +182,15 @@ def main():
     s, _, _ = bot.json("/api/auth/login", "POST", body)
     check("honeypot rejected", s == 400, f"status={s}")
 
+    # Email verification surface (no provider locally -> auto-verify path above)
+    check("health email field", health.get("email") in ("resend", "not-configured"), str(health.get("email")))
+    s, _, d = anon.json("/api/auth/verify", "POST", {"token": "invalid-token"})
+    check("verify invalid token rejected", s == 400, f"status={s}")
+    s, _, d = anon.json("/api/auth/resend-verification", "POST", {"email": "nobody@example.com"})
+    check("resend generic (no enumeration)", s == 200 and "If that email" in d.get("message", ""), f"status={s}")
+    s, _, _ = anon.req("/verify?token=invalid-token")
+    check("verify page 200", s == 200, f"status={s}")
+
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
     sys.exit(1 if failed else 0)

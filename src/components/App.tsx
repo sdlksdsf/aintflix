@@ -124,7 +124,27 @@ function AuthScreen({ onAuthed }: { onAuthed: (s: SessionPayload) => void }) {
   const [captchaKey, setCaptchaKey] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [verifyPending, setVerifyPending] = useState("");
+  const [notice, setNotice] = useState("");
+  const [resendIn, setResendIn] = useState(0);
   const startedAt = useRef(Date.now());
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn((v) => v - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
+
+  const resendVerification = async (target: string) => {
+    if (!target || resendIn > 0) return;
+    setNotice("");
+    const { data } = await api("/api/auth/resend-verification", {
+      method: "POST",
+      body: JSON.stringify({ email: target }),
+    });
+    setNotice(data.message ?? "If that email has an unverified account, a new verification link is on its way.");
+    setResendIn(60);
+  };
 
   const strength = useMemo(() => {
     let s = 0;
@@ -154,12 +174,53 @@ function AuthScreen({ onAuthed }: { onAuthed: (s: SessionPayload) => void }) {
     setBusy(false);
     if (!ok) {
       setError(data.error ?? "Something went wrong. Please try again.");
+      if (data.code === "email_unverified") setVerifyPending(data.email ?? email);
       setCaptchaKey((k) => k + 1);
       startedAt.current = Date.now() - 2000;
       return;
     }
+    if (data.verificationRequired) {
+      setVerifyPending(data.email ?? email);
+      setNotice(data.message ?? "We sent a verification email — open the link in it to enter AintFlix.");
+      setResendIn(60);
+      return;
+    }
     onAuthed(data as SessionPayload);
   };
+
+  if (verifyPending) {
+    return (
+      <div className="auth-wrap">
+        <div className="auth-shade" aria-hidden />
+        <div className="auth-card" style={{ position: "relative", zIndex: 1 }}>
+          <span className="logo">
+            Aint<span>Flix</span>
+          </span>
+          <h1 style={{ fontSize: 24, margin: "18px 0 8px" }}>📧 Verify your email</h1>
+          <p className="auth-tag">
+            We sent a verification link to <b>{verifyPending}</b>. Open it to confirm your email and enter AintFlix.
+            The link expires in 24 hours. Check spam/promotions if you don&apos;t see it.
+          </p>
+          {error && <div className="form-error" role="alert">{error}</div>}
+          {notice && <p className="hint" role="status">{notice}</p>}
+          <button
+            type="button"
+            className="btn btn-accent btn-wide"
+            disabled={resendIn > 0}
+            onClick={() => void resendVerification(verifyPending)}
+          >
+            {resendIn > 0 ? `Resend email in ${resendIn}s` : "Resend verification email"}
+          </button>
+          <p className="auth-alt">
+            Already verified?{" "}
+            <button type="button" className="linklike" onClick={() => { setVerifyPending(""); setTab("in"); setError(""); setNotice(""); }}>
+              Sign in
+            </button>
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="auth-wrap">
@@ -998,7 +1059,17 @@ function Settings({
           Catalog: <b>{session.catalogMode === "tmdb" ? "TMDB (live posters, backdrops & trailers)" : "Built-in seed catalog"}</b>
           <br />
           Captcha: <b>{session.turnstileSiteKey ? "Cloudflare Turnstile" : "Built-in human challenge"}</b>
+          <br />
+          Email verification: <b>{session.emailMode === "resend" ? "On — new accounts must verify their email" : "Not configured — accounts auto-verify until an email provider is added"}</b>
         </p>
+        {session.emailMode !== "resend" && (
+          <p className="panel-sub">
+            To require email verification: create a free Resend account, verify your domain (DNS records Resend gives
+            you), create an API key, then set <code>RESEND_API_KEY</code> and <code>EMAIL_FROM</code> (e.g.{" "}
+            <code>AintFlix &lt;hello@yourdomain.com&gt;</code>) in Vercel environment variables and redeploy.
+            Verification then turns on automatically for new signups.
+          </p>
+        )}
         {session.dbMode === "memory" && (
           <p className="panel-sub">
             To make accounts permanent and cross-device, connect a Vercel Blob store (sets{" "}

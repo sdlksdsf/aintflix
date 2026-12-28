@@ -91,6 +91,7 @@ export function toPublicUser(u: DbUser): PublicUser {
 export async function sessionPayload(user: DbUser) {
   const { dbMode } = await import("./store");
   const { catalogMode } = await import("./tmdb");
+  const { emailMode } = await import("./email");
   const data = await getUserData(user.id);
   return {
     user: toPublicUser(user),
@@ -101,6 +102,7 @@ export async function sessionPayload(user: DbUser) {
     lists: data.lists,
     dbMode: dbMode(),
     catalogMode: catalogMode(),
+    emailMode: emailMode(),
     turnstileSiteKey: process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || null,
   };
 }

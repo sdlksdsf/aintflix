@@ -480,3 +480,5 @@ input,select,textarea{font:inherit;color:var(--text)}
 .ep-main p{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .ep-skeleton{height:86px;border-radius:12px;margin:10px 0;background:linear-gradient(100deg,var(--surface) 40%,var(--surface2) 50%,var(--surface) 60%);background-size:200% 100%;animation:shimmer 1.3s infinite}
 .load-more{display:flex;flex-direction:column;align-items:center;gap:10px;padding:6px 16px 56px;color:var(--muted);font-size:13.5px;font-weight:600}
+
+.linklike{color:var(--accent);font-weight:700;text-decoration:underline;cursor:pointer;background:none;border:none;font:inherit;padding:0}

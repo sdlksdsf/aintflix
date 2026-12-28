@@ -65,6 +65,9 @@ The demo account is shared and may be reset — create your own account for pers
 | `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | Optional | Cloudflare Turnstile site key (public) |
 | `TURNSTILE_SECRET_KEY` | Optional | Cloudflare Turnstile secret key (server-only, never expose) |
 | `NEXT_PUBLIC_REPO_URL` | Optional | Public GitHub repo URL shown in footer/about links |
+| `RESEND_API_KEY` | Optional (enables email verification) | Resend API key. Unset = signups auto-verify, health shows `"email":"not-configured"` |
+| `EMAIL_FROM` | With Resend | Sender on your verified domain, e.g. `AintFlix <hello@yourdomain.com>` |
+| `NEXT_PUBLIC_SITE_URL` | Optional | Public URL for verification links (falls back to request origin) |
 
 Copy `.env.example` to `.env.local` for local development. Never commit real secrets.
 
@@ -79,6 +82,18 @@ Copy `.env.example` to `.env.local` for local development. Never commit real sec
 3. Set it as `DATABASE_URL` locally and in your host's environment settings.
 4. Run the schema setup provided in `db/` (see `docs/ARCHITECTURE.md` for the table list), then restart/redeploy. The app creates/uses tables for users, sessions, history, watchlist, ratings, lists, preferences, and login attempts.
 5. Verify with `GET /api/health` and by signing up a fresh account.
+
+## 📧 Email verification setup (Resend)
+
+New accounts must verify their email before entering **once an email provider is configured**. Until then signups auto-verify (nobody gets locked out) and `GET /api/health` shows `"email":"not-configured"`.
+
+1. Create a free account at [resend.com](https://resend.com).
+2. Add and verify your domain (Resend shows the DNS records to add at your registrar; wait for "Verified").
+3. Create an API key (Resend → API Keys).
+4. In Vercel → Project → Settings → Environment Variables, set `RESEND_API_KEY` and `EMAIL_FROM` (e.g. `AintFlix <hello@yourdomain.com>`), then redeploy.
+5. Verify `GET /api/health` shows `"email":"resend"`, then sign up with a fresh email and confirm the verification email arrives.
+
+> ⚠️ The default sender `onboarding@resend.dev` only delivers to the Resend account owner's own inbox. Real users require `EMAIL_FROM` on a domain you verified. Verification links expire in 24 hours, are single-use, and only a SHA-256 hash of the token is stored. Existing accounts are grandfathered as verified.
 
 ## 🎞️ TMDB setup
 
