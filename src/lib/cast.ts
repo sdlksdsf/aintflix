@@ -88,9 +88,25 @@ function creditAllowed(genreIds: number[], adult: boolean, mode: AgeMode): boole
   );
 }
 
+const NON_SCRIPTED_GENRES = new Set([10767, 10763, 10764]); // Talk, News, Reality
+const NON_SCRIPTED_CHARACTER =
+  /^(self|himself|herself|themselves|guest|special guest|host|co-host|cohost|presenter|interviewee|contestant|judge|panelist)\b/i;
+
+/**
+ * Talk-show / news / reality appearances (character "Self", "Guest", host…)
+ * are not acting roles. They stay in the filmography but sort after every
+ * scripted acting/voice credit, so Known For leads with real work
+ * (Breaking Bad) instead of late-night appearances (Tonight Show/Conan).
+ */
+export function isScriptedCredit(character: string, genreIds: number[] = []): boolean {
+  if (genreIds.some((id) => NON_SCRIPTED_GENRES.has(id))) return false;
+  if (NON_SCRIPTED_CHARACTER.test(character.trim())) return false;
+  return true;
+}
+
 /** Pure person mapper (exported for offline mock-payload verification). */
 export function mapPersonPayload(payload: TmdbPersonPayload, mode: AgeMode): PersonDetail {
-  const byTitle = new Map<string, FilmographyCredit>();
+  const byTitle = new Map<string, FilmographyCredit & { scripted: boolean }>();
   for (const c of payload.combined_credits?.cast ?? []) {
     if (c.media_type !== "movie" && c.media_type !== "tv") continue;
     const name = (c.title ?? c.name ?? "").trim();
@@ -100,7 +116,8 @@ export function mapPersonPayload(payload: TmdbPersonPayload, mode: AgeMode): Per
     const titleId = `tmdb-${kind}-${c.id}`;
     const { character, isVoice } = splitVoice(c.character);
     const year = Number((c.release_date ?? c.first_air_date ?? "").slice(0, 4)) || undefined;
-    const credit: FilmographyCredit = {
+    const credit: FilmographyCredit & { scripted: boolean } = {
+      scripted: isScriptedCredit(character, c.genre_ids ?? []),
       titleId,
       tmdbId: c.id,
       kind,
@@ -114,19 +131,37 @@ export function mapPersonPayload(payload: TmdbPersonPayload, mode: AgeMode): Per
     };
     const existing = byTitle.get(titleId);
     // Same title, multiple roles: keep the most prominent credit, merge
-    // distinct character names so voice roles aren't lost.
+    // distinct character names so voice roles aren't lost. A scripted role
+    // upgrades a Self/guest credit for the same title.
     if (!existing) byTitle.set(titleId, credit);
-    else if (character && existing.character && !existing.character.includes(character)) {
-      existing.character = `${existing.character} / ${character}`;
-      existing.isVoice = existing.isVoice || credit.isVoice;
-    } else if (character && !existing.character) {
-      existing.character = character;
-      existing.isVoice = credit.isVoice;
+    else {
+      if (credit.scripted && !existing.scripted) {
+        existing.scripted = true;
+        existing.character = character || existing.character;
+        existing.isVoice = credit.isVoice || existing.isVoice;
+      } else if (character && existing.character && !existing.character.includes(character)) {
+        existing.character = `${existing.character} / ${character}`;
+        existing.isVoice = existing.isVoice || credit.isVoice;
+      } else if (character && !existing.character) {
+        existing.character = character;
+        existing.isVoice = credit.isVoice;
+      }
+      existing.popularity = Math.max(existing.popularity, credit.popularity);
     }
   }
+  // Scripted acting/voice first (by popularity), then talk/news/reality
+  // appearances (by popularity). If everything is non-scripted, list is
+  // simply popularity-ordered — never emptied by the deprioritization.
   const filmography = [...byTitle.values()]
-    .sort((a, b) => b.popularity - a.popularity)
-    .slice(0, 24);
+    .sort((a, b) =>
+      a.scripted === b.scripted
+        ? b.popularity - a.popularity
+        : a.scripted
+          ? -1
+          : 1,
+    )
+    .slice(0, 24)
+    .map(({ scripted: _scripted, ...credit }) => credit);
   return {
     id: payload.id,
     name: payload.name?.trim() || "Unknown",

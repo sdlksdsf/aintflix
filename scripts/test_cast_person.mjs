@@ -76,4 +76,33 @@ ok("person filmography age-filtered: teen drops adult, kids strictly family", ()
   assert.equal(kids.filmography[0].character, "Dad");
 });
 
+ok("filmography: talk/news/reality Self credits sort after scripted roles", () => {
+  const p = mapPersonPayload({
+    id: 17419, name: "Bryan Cranston",
+    combined_credits: { cast: [
+      { id: 59941, media_type: "tv", name: "The Tonight Show Starring Jimmy Fallon", character: "Self - Guest", genre_ids: [10767], popularity: 900 },
+      { id: 45789, media_type: "tv", name: "Conan", character: "Himself", genre_ids: [10767, 35], popularity: 800 },
+      { id: 1396, media_type: "tv", name: "Breaking Bad", character: "Walter White", genre_ids: [18, 80], popularity: 300 },
+      { id: 1399, media_type: "tv", name: "Some Reality Show", character: "Host", genre_ids: [10764], popularity: 700 },
+      { id: 862, media_type: "movie", title: "Family Movie", character: "Dad (voice)", genre_ids: [10751, 16], popularity: 100 },
+      { id: 1400, media_type: "tv", name: "Evening News", character: "Self", genre_ids: [10763], popularity: 950 },
+    ] },
+  }, "adult");
+  assert.deepEqual(p.filmography.map((f) => f.name), [
+    "Breaking Bad", "Family Movie",
+    "Evening News", "The Tonight Show Starring Jimmy Fallon", "Conan", "Some Reality Show",
+  ]);
+});
+
+ok("filmography: all-talk person keeps popularity order (never emptied)", () => {
+  const p = mapPersonPayload({
+    id: 1, name: "Talk Host",
+    combined_credits: { cast: [
+      { id: 10, media_type: "tv", name: "Show A", character: "Host", genre_ids: [10767], popularity: 50 },
+      { id: 11, media_type: "tv", name: "Show B", character: "Self", genre_ids: [10767], popularity: 90 },
+    ] },
+  }, "adult");
+  assert.deepEqual(p.filmography.map((f) => f.name), ["Show B", "Show A"]);
+});
+
 console.log(`\n${n}/${n} cast/person tests passed`);
