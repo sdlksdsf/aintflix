@@ -191,6 +191,15 @@ def main():
     s, _, _ = anon.req("/verify?token=invalid-token")
     check("verify page 200", s == 200, f"status={s}")
 
+    # Person biography API guards
+    s, _, _ = anon.json("/api/person?id=17419")
+    check("person requires auth", s == 401, f"status={s}")
+    s, _, _ = demo.json("/api/person?id=not-a-number")
+    check("person invalid id rejected", s == 400, f"status={s}")
+    s, _, d = demo.json(f"/api/title?id={tid}&season=1")
+    check("title detail has castDetailed", s == 200 and isinstance(d.get("detail", {}).get("castDetailed"), list),
+          f"status={s}")
+
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
     sys.exit(1 if failed else 0)

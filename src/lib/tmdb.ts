@@ -4,7 +4,9 @@
 // receives mapped Title objects.
 // Attribution: This product uses the TMDB API but is not endorsed or certified by TMDB.
 import { SEED_CATALOG } from "./catalog";
-import type { Episode, Title } from "./types";
+import type { AgeMode, CastMember, Episode, PersonDetail, Title } from "./types";
+import { mapCastDetailed, mapPersonPayload, type TmdbPersonPayload } from "./cast";
+export { mapCastDetailed, mapPersonPayload, splitVoice, type TmdbPersonPayload } from "./cast";
 
 export function catalogMode(): "tmdb" | "seed" {
   return process.env.TMDB_ACCESS_TOKEN || process.env.TMDB_API_KEY ? "tmdb" : "seed";
@@ -144,6 +146,7 @@ function catalogPlan(): { path: string; kind: "movie" | "tv" }[] {
 const cache = globalThis as unknown as {
   __aintflixCatalog?: { at: number; titles: Title[] };
   __aintflixDetail?: Map<string, { at: number; detail: TitleDetail }>;
+  __aintflixPerson?: Map<string, { at: number; person: PersonDetail }>;
 };
 
 export async function getCatalog(): Promise<Title[]> {
@@ -234,6 +237,8 @@ export interface TitleDetail {
   id: string;
   source: "tmdb" | "seed" | "fallback";
   cast: string[];
+  /** Rich cast / voice cast with photos + character names (top ~18). */
+  castDetailed: CastMember[];
   certification?: string;
   runtimeMin?: number;
   trailerKey?: string;
@@ -256,7 +261,16 @@ export interface TmdbDetailPayload extends TmdbItem {
   number_of_seasons?: number;
   number_of_episodes?: number;
   seasons?: { season_number: number; name?: string; episode_count?: number }[];
-  credits?: { cast?: { name: string; order?: number }[] };
+  credits?: {
+    cast?: {
+      id?: number;
+      name: string;
+      character?: string;
+      profile_path?: string | null;
+      known_for_department?: string;
+      order?: number;
+    }[];
+  };
   videos?: { results?: { key: string; site: string; type: string; official?: boolean }[] };
   content_ratings?: { results?: { iso_3166_1: string; rating: string }[] };
   release_dates?: {
@@ -298,10 +312,8 @@ export function mapDetailPayload(
   seasonPayload: TmdbSeasonPayload | null,
   requestedSeason: number,
 ): TitleDetail {
-  const cast = [...(details.credits?.cast ?? [])]
-    .sort((a, b) => (a.order ?? 99) - (b.order ?? 99))
-    .slice(0, 8)
-    .map((c) => c.name);
+  const castDetailed = mapCastDetailed(details.credits?.cast, 18);
+  const cast = castDetailed.slice(0, 8).map((c) => c.name);
   const trailer = (details.videos?.results ?? [])
     .filter((v) => v.site === "YouTube" && (v.type === "Trailer" || v.type === "Teaser"))
     .sort((a, b) => Number(b.type === "Trailer") - Number(a.type === "Trailer") || Number(b.official ?? false) - Number(a.official ?? false))[0];
@@ -335,6 +347,7 @@ export function mapDetailPayload(
     id: `tmdb-${kind}-${tmdbId}`,
     source: "tmdb",
     cast,
+    castDetailed,
     certification: certification || undefined,
     runtimeMin: kind === "movie" ? details.runtime || undefined : details.episode_run_time?.[0] || undefined,
     trailerKey: trailer?.key,
@@ -378,4 +391,20 @@ export async function getTitleDetail(
   }
   cache.__aintflixDetail.set(cacheKey, { at: Date.now(), detail });
   return detail;
+}
+
+/* ---------------- Person biography + filmography ---------------- */
+
+export async function getPerson(id: number, mode: AgeMode): Promise<PersonDetail | null> {
+  if (catalogMode() === "seed") return null;
+  const cacheKey = `${id}:${mode}`;
+  cache.__aintflixPerson ??= new Map();
+  const hit = cache.__aintflixPerson.get(cacheKey);
+  if (hit && Date.now() - hit.at < 60 * 60_000) return hit.person;
+  const payload = await tmdbFetch<TmdbPersonPayload>(
+    `/person/${id}?append_to_response=combined_credits,images`,
+  );
+  const person = mapPersonPayload(payload, mode);
+  cache.__aintflixPerson.set(cacheKey, { at: Date.now(), person });
+  return person;
 }

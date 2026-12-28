@@ -50,6 +50,48 @@ export interface Title {
   source: "seed" | "tmdb";
 }
 
+/** One credited cast / voice-cast member (TMDB credits; seed = name only). */
+export interface CastMember {
+  /** TMDB person id; absent in seed mode (no biography available). */
+  id?: number;
+  name: string;
+  character: string;
+  profileUrl?: string;
+  knownForDepartment?: string;
+  order: number;
+  /** True when the credit is a voice role ("(voice)" in TMDB character). */
+  isVoice?: boolean;
+}
+
+export interface FilmographyCredit {
+  /** AintFlix title id, e.g. tmdb-tv-1396 — opens that title's detail. */
+  titleId: string;
+  tmdbId: number;
+  kind: "movie" | "tv";
+  name: string;
+  year?: number;
+  character: string;
+  isVoice?: boolean;
+  posterUrl?: string;
+  score?: number;
+  popularity: number;
+}
+
+/** Real person biography + filmography (TMDB person endpoint only). */
+export interface PersonDetail {
+  id: number;
+  name: string;
+  biography: string;
+  birthday?: string;
+  deathday?: string;
+  placeOfBirth?: string;
+  knownForDepartment?: string;
+  profileUrl?: string;
+  popularity: number;
+  alsoKnownAs: string[];
+  filmography: FilmographyCredit[];
+}
+
 export interface Preferences {
   accent: string; // hex
   theme: "dark" | "light" | "mono";

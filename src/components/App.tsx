@@ -1,12 +1,13 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type SessionPayload, type Title, type WatchEntry } from "@/lib/types";
+import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type CastMember, type FilmographyCredit, type SessionPayload, type Title, type WatchEntry } from "@/lib/types";
 import { ALL_GENRES, episodesFor } from "@/lib/catalog";
 import { moreLikeThis, recommend } from "@/lib/recommend";
 import { Art, Card, PagedGrid, Row, durationLabel, fmtTime, type CardHandlers } from "./ui";
 import Player from "./Player";
 import AnimeHub from "./AnimeHub";
+import { CastRow, PersonView } from "./CastPerson";
 
 export type View = "home" | "movies" | "series" | "anime" | "kids" | "adult" | "search" | "mylist" | "history" | "settings";
 
@@ -402,6 +403,7 @@ function Detail({
   onOpen,
   onAddToList,
   onCreateList,
+  onOpenCredit,
 }: {
   title: Title;
   catalog: Title[];
@@ -414,11 +416,13 @@ function Detail({
   onOpen: (t: Title) => void;
   onAddToList: (listId: string, t: Title) => void;
   onCreateList: (name: string, t?: Title) => void;
+  onOpenCredit: (credit: FilmographyCredit) => void;
 }) {
   const generatedEpisodes = useMemo(() => episodesFor(title), [title]);
   const [season, setSeason] = useState(1);
   const [detailData, setDetailData] = useState<{
     cast: string[];
+    castDetailed?: CastMember[];
     certification?: string;
     runtimeMin?: number;
     trailerKey?: string;
@@ -465,22 +469,31 @@ function Detail({
       episodeCount: generatedEpisodes.filter((e) => e.season === sn).length,
     }));
   const [newList, setNewList] = useState("");
+  const [selectedPerson, setSelectedPerson] = useState<CastMember | null>(null);
   const historyEntry = session.history.find((h) => h.titleId === title.id);
   const rating = session.ratings[title.id];
   const inList = session.watchlist.includes(title.id);
   const similar = useMemo(() => moreLikeThis(catalog, title), [catalog, title]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !selectedPerson) onClose();
+    };
     window.addEventListener("keydown", onKey);
     document.body.style.overflow = "hidden";
     return () => {
       window.removeEventListener("keydown", onKey);
       document.body.style.overflow = "";
     };
-  }, [onClose]);
+  }, [onClose, selectedPerson]);
+
+  const castDetailed: CastMember[] =
+    detailData?.castDetailed?.length
+      ? detailData.castDetailed
+      : enriched.cast.map((name, i) => ({ name, character: "", order: i }));
 
   return (
+    <>
     <div className="modal-back" onClick={onClose} role="dialog" aria-modal="true" aria-label={title.name}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <button className="modal-close" onClick={onClose} aria-label="Close">
@@ -568,10 +581,6 @@ function Detail({
             </div>
             <div>
               <p className="fact">
-                <span>Cast: </span>
-                {enriched.cast.length ? enriched.cast.join(", ") : detailLoading ? "Loading cast…" : "Cast unavailable"}
-              </p>
-              <p className="fact">
                 <span>Genres: </span>
                 {title.genres.join(", ")}
               </p>
@@ -629,6 +638,13 @@ function Detail({
               </div>
             </div>
           </div>
+
+          <CastRow
+            cast={castDetailed}
+            isAnime={title.type === "anime"}
+            loading={detailLoading && !detailData}
+            onSelect={setSelectedPerson}
+          />
 
           {title.type !== "movie" && (
             <>
@@ -736,6 +752,17 @@ function Detail({
         </div>
       </div>
     </div>
+    {selectedPerson && (
+      <PersonView
+        member={selectedPerson}
+        onBack={() => setSelectedPerson(null)}
+        onOpenCredit={(credit) => {
+          setSelectedPerson(null);
+          onOpenCredit(credit);
+        }}
+      />
+    )}
+    </>
   );
 }
 
@@ -2041,6 +2068,32 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
           onOpen={(t) => setDetail(t)}
           onAddToList={(listId, t) => void toggleInCustomList(listId, t)}
           onCreateList={(name, t) => void createList(name, t)}
+          onOpenCredit={(credit) => {
+            const known = catalog.find((t) => t.id === credit.titleId);
+            if (known) {
+              setDetail(known);
+              return;
+            }
+            // Not in loaded catalog: minimal shell, /api/title enriches it
+            // (and age-gates it server-side) when the detail opens.
+            setDetail({
+              id: credit.titleId,
+              name: credit.name,
+              type: credit.kind === "tv" ? "series" : "movie",
+              year: credit.year ?? new Date().getFullYear(),
+              maturity: "PG-13",
+              score: credit.score ?? 0,
+              genres: [],
+              cast: [],
+              synopsis: "",
+              kids: false,
+              adult: false,
+              popularity: Math.min(100, Math.round(credit.popularity)),
+              hues: [350, 20],
+              posterUrl: credit.posterUrl,
+              source: "tmdb",
+            });
+          }}
         />
       )}
 

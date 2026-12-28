@@ -33,6 +33,7 @@ export async function GET(req: Request) {
       id: t.id,
       source,
       cast: t.cast,
+      castDetailed: t.cast.map((name, i) => ({ name, character: "", order: i })),
       certification: t.maturity,
       runtimeMin: t.runtimeMin,
       trailerKey: t.trailerKey,
