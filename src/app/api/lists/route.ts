@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { newId } from "@/lib/auth";
 import { getUserData, saveUserData } from "@/lib/store";
 import { err, isResponse, readJson, requireUser } from "@/lib/api";
-import type { CustomList } from "@/lib/types";
+import { mergeTitleSnapshots, sanitizeTitleSnapshot, type CustomList } from "@/lib/types";
 export const dynamic = "force-dynamic";
 
 const cleanListName = (s: unknown) =>
@@ -12,7 +12,7 @@ export async function GET() {
   const user = await requireUser();
   if (isResponse(user)) return user;
   const data = await getUserData(user.id);
-  return NextResponse.json({ lists: data.lists });
+  return NextResponse.json({ lists: data.lists, titleSnapshots: data.titleSnapshots ?? {} });
 }
 
 export async function POST(req: Request) {
@@ -30,8 +30,10 @@ export async function POST(req: Request) {
     createdAt: new Date().toISOString(),
   };
   const lists = [list, ...data.lists];
-  await saveUserData(user.id, { lists });
-  return NextResponse.json({ lists }, { status: 201 });
+  const snapshot = sanitizeTitleSnapshot(body.snapshot, list.titleIds[0] ?? "");
+  const titleSnapshots = mergeTitleSnapshots(data.titleSnapshots, snapshot);
+  await saveUserData(user.id, snapshot ? { lists, titleSnapshots } : { lists });
+  return NextResponse.json({ lists, titleSnapshots }, { status: 201 });
 }
 
 export async function PUT(req: Request) {
@@ -55,8 +57,13 @@ export async function PUT(req: Request) {
     return next;
   });
   if (!found) return err("List not found.", 404);
-  await saveUserData(user.id, { lists });
-  return NextResponse.json({ lists });
+  const snapId = typeof body.toggleTitleId === "string"
+    ? body.toggleTitleId.slice(0, 120)
+    : typeof body.titleId === "string" ? body.titleId.slice(0, 120) : "";
+  const snapshot = sanitizeTitleSnapshot(body.snapshot, snapId);
+  const titleSnapshots = mergeTitleSnapshots(data.titleSnapshots, snapshot);
+  await saveUserData(user.id, snapshot ? { lists, titleSnapshots } : { lists });
+  return NextResponse.json({ lists, titleSnapshots });
 }
 
 export async function DELETE(req: Request) {
@@ -66,5 +73,5 @@ export async function DELETE(req: Request) {
   const data = await getUserData(user.id);
   const lists = data.lists.filter((l) => l.id !== id);
   await saveUserData(user.id, { lists });
-  return NextResponse.json({ lists });
+  return NextResponse.json({ lists, titleSnapshots: data.titleSnapshots ?? {} });
 }

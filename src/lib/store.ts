@@ -3,7 +3,7 @@
 //  - In-memory (zero-config demo): seeded demo account, resets on restart.
 // Server-only module — never import from client components.
 import bcrypt from "bcryptjs";
-import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type WatchEntry } from "./types";
+import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type Title, type WatchEntry } from "./types";
 import { SEED_CATALOG } from "./catalog";
 import { normalizeEtag } from "./blob-etag";
 export { normalizeEtag } from "./blob-etag";
@@ -31,6 +31,8 @@ export interface UserData {
   ratings: Record<string, RatingValue>;
   preferences: Preferences;
   lists: CustomList[];
+  /** Sanitized snapshots for saved title ids (see types.sanitizeTitleSnapshot). */
+  titleSnapshots: Record<string, Title>;
 }
 
 export interface AttemptState {
@@ -45,7 +47,7 @@ export function dbMode(): "postgres" | "blob" | "memory" {
 }
 
 export function emptyData(): UserData {
-  return { history: [], watchlist: [], ratings: {}, preferences: { ...DEFAULT_PREFS }, lists: [] };
+  return { history: [], watchlist: [], ratings: {}, preferences: { ...DEFAULT_PREFS }, lists: [], titleSnapshots: {} };
 }
 
 function demoData(): UserData {
@@ -65,6 +67,7 @@ function demoData(): UserData {
     ratings: picks[0] ? { [picks[0].id]: "love" } : {},
     preferences: { ...DEFAULT_PREFS, onboarded: true, favoriteGenres: ["Action", "Sci-Fi", "Animation"] },
     lists: [],
+    titleSnapshots: Object.fromEntries(picks.slice(0, 7).map((t) => [t.id, t])),
   };
 }
 
@@ -255,6 +258,7 @@ async function pool(): Promise<PgPool> {
         CREATE TABLE IF NOT EXISTS ratings (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
         CREATE TABLE IF NOT EXISTS preferences (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
         CREATE TABLE IF NOT EXISTS custom_lists (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '[]'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+        CREATE TABLE IF NOT EXISTS title_snapshots (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
         CREATE TABLE IF NOT EXISTS login_attempts (key TEXT PRIMARY KEY, count INT NOT NULL DEFAULT 0, locked_until TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
       `);
       // Seed demo account once so a fresh production DB is instantly explorable.
@@ -276,6 +280,7 @@ const COLLECTION_TABLE: Record<keyof UserData, string> = {
   ratings: "ratings",
   preferences: "preferences",
   lists: "custom_lists",
+  titleSnapshots: "title_snapshots",
 };
 
 function rowToUser(r: Record<string, unknown>): DbUser {
@@ -387,7 +392,12 @@ export async function getUserData(id: string): Promise<UserData> {
     const doc = await blobDoc();
     const d = doc.data[id];
     if (!d) return id === "demo-user" ? demoData() : emptyData();
-    return { ...emptyData(), ...d, preferences: { ...DEFAULT_PREFS, ...(d.preferences ?? {}) } };
+    return {
+      ...emptyData(), ...d,
+      preferences: { ...DEFAULT_PREFS, ...(d.preferences ?? {}) },
+      titleSnapshots:
+        d.titleSnapshots && typeof d.titleSnapshots === "object" ? d.titleSnapshots : {},
+    };
   }
   if (dbMode() === "memory") {
     if (!mem().data.has(id)) mem().data.set(id, emptyData());

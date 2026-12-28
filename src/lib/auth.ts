@@ -100,6 +100,7 @@ export async function sessionPayload(user: DbUser) {
     watchlist: data.watchlist,
     ratings: data.ratings,
     lists: data.lists,
+    titleSnapshots: data.titleSnapshots ?? {},
     dbMode: dbMode(),
     catalogMode: catalogMode(),
     emailMode: emailMode(),

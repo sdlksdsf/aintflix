@@ -647,3 +647,16 @@ button.cast-card:hover,button.cast-card:focus-visible{transform:translateY(-4px)
 @media (hover:none){
   button.cast-card:hover,.filmo-card:hover{transform:none}
 }
+
+/* ---------- Server pagination (browse / search / anime explore) ---------- */
+.skeleton.portrait{aspect-ratio:2/3}
+.grid.refreshing,.ah-grid.refreshing{opacity:.45;pointer-events:none;transition:opacity .2s ease}
+.browse-count{color:var(--muted);font-size:14px;font-weight:700}
+.browse-count b{color:var(--text);font-weight:900}
+.filter-note{padding:0 clamp(16px,4vw,56px);color:var(--muted);font-size:13.5px;font-weight:600;margin-bottom:14px;line-height:1.55}
+.anime-hub .filter-note{color:#a8a8a8}
+.paged-error button{margin-top:16px}
+.load-more .more-error{color:#ff8a8a}
+.load-more button[disabled]{opacity:.6;cursor:wait}
+.spinner{display:inline-block;width:16px;height:16px;border-radius:50%;border:2.5px solid currentColor;border-top-color:transparent;animation:spin .7s linear infinite;vertical-align:-3px}
+@keyframes spin{to{transform:rotate(360deg)}}

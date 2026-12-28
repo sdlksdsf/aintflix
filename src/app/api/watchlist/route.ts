@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getUserData, saveUserData } from "@/lib/store";
 import { err, isResponse, readJson, requireUser } from "@/lib/api";
+import { mergeTitleSnapshots, sanitizeTitleSnapshot } from "@/lib/types";
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
@@ -13,6 +14,11 @@ export async function POST(req: Request) {
   const watchlist = data.watchlist.includes(titleId)
     ? data.watchlist.filter((id) => id !== titleId)
     : [titleId, ...data.watchlist].slice(0, 500);
-  await saveUserData(user.id, { watchlist });
-  return NextResponse.json({ watchlist });
+  // Optional Title snapshot (browse/search finds render later even when
+  // not in the loaded catalog). Sanitized server-side; kept on removal,
+  // since history/lists may still reference the id.
+  const snapshot = sanitizeTitleSnapshot(body.snapshot, titleId);
+  const titleSnapshots = mergeTitleSnapshots(data.titleSnapshots, snapshot);
+  await saveUserData(user.id, snapshot ? { watchlist, titleSnapshots } : { watchlist });
+  return NextResponse.json({ watchlist, titleSnapshots });
 }

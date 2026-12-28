@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getUserData, saveUserData } from "@/lib/store";
 import { err, isResponse, readJson, requireUser } from "@/lib/api";
-import type { WatchEntry } from "@/lib/types";
+import { mergeTitleSnapshots, sanitizeTitleSnapshot, type WatchEntry } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -9,7 +9,7 @@ export async function GET() {
   const user = await requireUser();
   if (isResponse(user)) return user;
   const data = await getUserData(user.id);
-  return NextResponse.json({ history: data.history });
+  return NextResponse.json({ history: data.history, titleSnapshots: data.titleSnapshots ?? {} });
 }
 
 export async function POST(req: Request) {
@@ -30,8 +30,10 @@ export async function POST(req: Request) {
   };
   const data = await getUserData(user.id);
   const history = [entry, ...data.history.filter((h) => h.titleId !== titleId)].slice(0, 300);
-  await saveUserData(user.id, { history });
-  return NextResponse.json({ history });
+  const snapshot = sanitizeTitleSnapshot(body.snapshot, titleId);
+  const titleSnapshots = mergeTitleSnapshots(data.titleSnapshots, snapshot);
+  await saveUserData(user.id, snapshot ? { history, titleSnapshots } : { history });
+  return NextResponse.json({ history, titleSnapshots });
 }
 
 export async function DELETE(req: Request) {
@@ -41,5 +43,6 @@ export async function DELETE(req: Request) {
   const data = await getUserData(user.id);
   const history = titleId ? data.history.filter((h) => h.titleId !== titleId) : [];
   await saveUserData(user.id, { history });
-  return NextResponse.json({ history });
+  // Snapshots are kept: watchlist/lists may still reference the id.
+  return NextResponse.json({ history, titleSnapshots: data.titleSnapshots ?? {} });
 }

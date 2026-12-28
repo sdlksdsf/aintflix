@@ -1,7 +1,17 @@
 "use client";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Preferences, SessionPayload, Title, WatchEntry } from "@/lib/types";
-import { Art, durationLabel, type CardHandlers } from "./ui";
+import {
+  Art,
+  LoadMoreBar,
+  PagedError,
+  SkeletonGrid,
+  durationLabel,
+  fmtCount,
+  titleSnapshotsOf,
+  useServerPaged,
+  type CardHandlers,
+} from "./ui";
 
 /**
  * Anime Hub V3 — portrait-poster-first layout inspired by Crunchyroll /
@@ -157,8 +167,8 @@ export default function AnimeHub({
   const [genre, setGenre] = useState("All");
   const [letter, setLetter] = useState("All");
   const [sort, setSort] = useState<ExploreSort>("popularity");
+  const [format, setFormat] = useState<"all" | "tv" | "film">("all");
   const [tab, setTab] = useState<BrowseTab>("popular");
-  const [visible, setVisible] = useState(48);
   const exploreRef = useRef<HTMLDivElement>(null);
   const simulcastRef = useRef<HTMLDivElement>(null);
   const calendarRef = useRef<HTMLDivElement>(null);
@@ -193,37 +203,53 @@ export default function AnimeHub({
   const genreTiles = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of anime) for (const g of t.genres) counts.set(g, (counts.get(g) ?? 0) + 1);
-    const ordered = [
-      ...GENRE_ORDER.filter((g) => counts.has(g)),
-      ...[...counts.keys()].filter((g) => !GENRE_ORDER.includes(g)).sort(),
-    ];
+    // Fall back to the standard genre list when the spotlight catalog is
+    // empty, so genre browsing still works against the server catalog.
+    const ordered = counts.size
+      ? [
+          ...GENRE_ORDER.filter((g) => counts.has(g)),
+          ...[...counts.keys()].filter((g) => !GENRE_ORDER.includes(g)).sort(),
+        ]
+      : GENRE_ORDER;
     return ordered.map((g, i) => ({ genre: g, count: counts.get(g) ?? 0, hue: (i * 47 + 18) % 360 }));
   }, [anime]);
 
+  /* Explore is server-paginated over the full anime catalog. Genre, sort
+     and format go to the API; a selected letter forces A–Z server order and
+     filters the loaded titles client-side (load more to browse deeper).
+     The sub/dub/simulcast filter also applies to loaded titles only. */
+  const effectiveSort: ExploreSort = letter !== "All" ? "az" : sort;
+  const explorePaged = useServerPaged({
+    enabled: true,
+    resetKey: `anime|${genre}|${effectiveSort}|${format}|${session.user.ageMode}|${session.preferences.kidsMode}|${session.preferences.maturityCap}`,
+    buildUrl: (page) =>
+      `/api/browse?type=anime&genre=${encodeURIComponent(genre)}&sort=${effectiveSort}&page=${page}` +
+      (format === "all" ? "" : `&format=${format}`),
+  });
+
   const explore = useMemo(() => {
-    let list = baseFiltered;
-    if (genre !== "All") list = list.filter((t) => t.genres.includes(genre));
+    let list = explorePaged.titles;
+    if (audioFilter === "sub") list = list.filter((t) => t.sub);
+    else if (audioFilter === "dub") list = list.filter((t) => t.dub);
+    else if (audioFilter === "simulcast") list = list.filter((t) => t.simulcast);
     if (letter !== "All") {
       list = list.filter((t) => {
         const first = t.name.replace(/^The /, "").charAt(0).toUpperCase();
         return letter === "#" ? !/[A-Z]/.test(first) : first === letter;
       });
     }
-    const arr = [...list];
-    if (sort === "rating") arr.sort((a, b) => b.score - a.score);
-    else if (sort === "year") arr.sort((a, b) => b.year - a.year || b.popularity - a.popularity);
-    else if (sort === "az") arr.sort((a, b) => a.name.localeCompare(b.name));
-    else arr.sort((a, b) => b.popularity - a.popularity);
-    return arr;
-  }, [baseFiltered, genre, letter, sort]);
+    return list;
+  }, [explorePaged.titles, audioFilter, letter]);
+  const clientFiltered = audioFilter !== "all" || letter !== "All";
 
   const scrollTo = (ref: React.RefObject<HTMLDivElement | null>) =>
     ref.current?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
 
-  const pickGenre = (g: string) => { setGenre(g); setVisible(48); scrollTo(exploreRef); };
+  const pickGenre = (g: string) => { setGenre(g); scrollTo(exploreRef); };
 
   const pickTab = (next: BrowseTab) => {
     setTab(next);
+    if (next !== "az") setLetter("All");
     if (next === "popular") { setSort("popularity"); scrollTo(trendingRef); }
     else if (next === "new") { setSort("year"); scrollTo(exploreRef); }
     else if (next === "simulcast") { setAudioFilter("simulcast"); scrollTo(simulcastRef); }
@@ -255,12 +281,14 @@ export default function AnimeHub({
     () => [...anime].sort((a, b) => b.popularity + b.score * 4 - (a.popularity + a.score * 4)).slice(0, 10),
     [anime],
   );
+  const snapshots = titleSnapshotsOf(session);
   const continueAnime = useMemo(
     () => session.history
       .filter((entry) => !entry.completed && entry.positionSec > 5)
-      .map((entry) => ({ entry, title: byId.get(entry.titleId) }))
+      .map((entry) => ({ entry, title: byId.get(entry.titleId) ?? snapshots[entry.titleId] }))
       .filter((x): x is { entry: WatchEntry; title: Title } => Boolean(x.title) && x.title!.type === "anime"),
-    [session.history, byId],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session.history, byId, session],
   );
 
   const maxYear = anime.reduce((m, t) => Math.max(m, t.year), 0);
@@ -272,10 +300,14 @@ export default function AnimeHub({
     { title: "Anime Films", sub: "One sitting, full story", titles: baseFiltered.filter((t) => t.runtimeMin && (!t.seasons || t.seasons <= 1)) },
   ];
 
-  const watchlistAnime = session.watchlist.filter((id) => byId.get(id)?.type === "anime").length;
+  const watchlistAnime = session.watchlist.filter(
+    (id) => (byId.get(id) ?? snapshots[id])?.type === "anime",
+  ).length;
   const letters = ["All", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""), "#"];
 
-  if (!anime.length) {
+  // Preload rows can be empty while the server catalog still has anime;
+  // only show the empty state once Explore confirms there is nothing.
+  if (!anime.length && !explorePaged.loading && !explorePaged.titles.length && explorePaged.totalResults === 0) {
     return (
       <main className="page anime-hub">
         <div className="empty">
@@ -382,6 +414,7 @@ export default function AnimeHub({
 
       {/* ---------- Trending strip ---------- */}
       <div ref={trendingRef} className="ah-anchor" />
+      {trending.length > 0 && (
       <section className="ah-section" aria-label="Trending anime">
         <div className="ah-head"><h2>Trending</h2><span>What everyone is watching right now</span></div>
         <div className="ah-trending">
@@ -393,6 +426,7 @@ export default function AnimeHub({
           ))}
         </div>
       </section>
+      )}
 
       {/* ---------- Continue watching ---------- */}
       {continueAnime.length > 0 && (
@@ -496,14 +530,14 @@ export default function AnimeHub({
 
       {/* ---------- Browse by genre ---------- */}
       <section className="ah-section" aria-label="Browse anime by genre">
-        <div className="ah-head"><h2>Browse by Genre</h2><span>Tap a genre to explore it below</span></div>
+        <div className="ah-head"><h2>Browse by Genre</h2><span>Tap a genre to explore the full catalog below · tile counts are from the spotlight catalog</span></div>
         <div className="ah-genres">
           <button
             className={`ah-genre${genre === "All" ? " on" : ""}`}
             style={{ background: "linear-gradient(135deg,#ff5e00,#b83a00)" }}
             onClick={() => pickGenre("All")}
           >
-            <b>All Anime</b><small>{anime.length} titles</small>
+            <b>All Anime</b><small>{fmtCount(anime.length)} spotlight titles</small>
           </button>
           {genreTiles.map(({ genre: g, count, hue }) => (
             <button
@@ -513,7 +547,7 @@ export default function AnimeHub({
               onClick={() => pickGenre(g)}
               aria-pressed={genre === g}
             >
-              <b>{g}</b><small>{count} title{count === 1 ? "" : "s"}</small>
+              <b>{g}</b><small>{fmtCount(count)} spotlight title{count === 1 ? "" : "s"}</small>
             </button>
           ))}
         </div>
@@ -524,7 +558,16 @@ export default function AnimeHub({
       <section className="ah-section" aria-label="Explore anime">
         <div className="ah-head">
           <h2>Explore {genre === "All" ? "All Anime" : `${genre} Anime`}</h2>
-          <span>{explore.length} title{explore.length === 1 ? "" : "s"}{audioFilter !== "all" ? ` · ${audioFilter}` : ""}</span>
+          <span aria-live="polite">
+            {explorePaged.totalResults !== null
+              ? `${fmtCount(explorePaged.totalResults)} anime titles${format === "film" ? " · films" : format === "tv" ? " · series" : ""}`
+              : explorePaged.loading
+                ? "Loading…"
+                : ""}
+            {clientFiltered && explorePaged.titles.length > 0
+              ? ` · ${fmtCount(explore.length)} of ${fmtCount(explorePaged.titles.length)} loaded match${audioFilter !== "all" ? ` ${audioFilter}` : ""}${letter !== "All" ? ` “${letter}”` : ""}`
+              : ""}
+          </span>
         </div>
         <div className="ah-explore-bar">
           <div className="ah-filter-chips" role="group" aria-label="Filter anime">
@@ -535,7 +578,21 @@ export default function AnimeHub({
                 key={value}
                 className={audioFilter === value ? "on" : ""}
                 aria-pressed={audioFilter === value}
-                onClick={() => { setAudioFilter(value); setVisible(48); }}
+                onClick={() => setAudioFilter(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="ah-filter-chips" role="group" aria-label="Anime format">
+            {([
+              ["all", "All formats"], ["tv", "Series"], ["film", "Films"],
+            ] as ["all" | "tv" | "film", string][]).map(([value, label]) => (
+              <button
+                key={value}
+                className={format === value ? "on" : ""}
+                aria-pressed={format === value}
+                onClick={() => setFormat(value)}
               >
                 {label}
               </button>
@@ -543,7 +600,12 @@ export default function AnimeHub({
           </div>
           <label className="ah-sort">
             Sort
-            <select value={sort} onChange={(e) => { setSort(e.target.value as ExploreSort); setVisible(48); }}>
+            <select
+              value={effectiveSort}
+              disabled={letter !== "All"}
+              title={letter !== "All" ? "A–Z order while a letter is selected" : undefined}
+              onChange={(e) => setSort(e.target.value as ExploreSort)}
+            >
               <option value="popularity">Popular</option>
               <option value="year">New</option>
               <option value="rating">Top Rated</option>
@@ -557,30 +619,48 @@ export default function AnimeHub({
               key={l}
               className={letter === l ? "on" : ""}
               aria-pressed={letter === l}
-              onClick={() => { setLetter(l); setVisible(48); }}
+              onClick={() => setLetter(l)}
             >
               {l}
             </button>
           ))}
         </div>
-        {explore.length ? (
+        {letter !== "All" && (
+          <p className="filter-note">
+            A–Z sort — showing loaded titles starting with “{letter}”. Load more to browse deeper into the alphabet.
+          </p>
+        )}
+        {audioFilter !== "all" && (
+          <p className="filter-note">
+            {audioFilter === "simulcast" ? "Simulcast" : audioFilter === "dub" ? "Dub" : "Sub"} filter applies to the{" "}
+            {fmtCount(explorePaged.titles.length)} titles loaded so far — load more for more matches.
+          </p>
+        )}
+        {explorePaged.loading && !explorePaged.titles.length ? (
+          <SkeletonGrid portrait className="ah-grid" count={24} />
+        ) : explorePaged.error && !explorePaged.titles.length ? (
+          <PagedError message={explorePaged.error} onRetry={explorePaged.retry} />
+        ) : explore.length ? (
           <>
-            <div className="ah-grid">
-              {explore.slice(0, visible).map((t) => <PosterCard key={t.id} t={t} h={handlers} />)}
+            <div className={`ah-grid${explorePaged.refreshing ? " refreshing" : ""}`} aria-busy={explorePaged.refreshing}>
+              {explore.map((t) => <PosterCard key={t.id} t={t} h={handlers} />)}
             </div>
-            {visible < explore.length && (
-              <div className="load-more">
-                <button className="ah-btn-glass dark" onClick={() => setVisible((v) => v + 48)}>
-                  Load More ({explore.length - visible} remaining)
-                </button>
-                <span>Showing {Math.min(visible, explore.length)} of {explore.length}</span>
-              </div>
-            )}
+            <LoadMoreBar paged={explorePaged} buttonClassName="ah-btn-glass dark" noun="anime titles" showingCount={clientFiltered ? explore.length : undefined} />
+          </>
+        ) : explorePaged.titles.length ? (
+          <>
+            <div className="empty">
+              <b>No loaded titles match those filters yet</b>
+              {explorePaged.hasMore
+                ? "Load more to search deeper, or switch the Sub / Dub / Simulcast filter above."
+                : "Try another genre, letter, or switch the Sub / Dub / Simulcast filter above."}
+            </div>
+            <LoadMoreBar paged={explorePaged} buttonClassName="ah-btn-glass dark" noun="anime titles" showingCount={clientFiltered ? explore.length : undefined} />
           </>
         ) : (
           <div className="empty">
             <b>No anime matches those filters</b>
-            Try another genre, letter, or switch the Sub / Dub / Simulcast filter above.
+            Try another genre or format.
           </div>
         )}
       </section>
@@ -589,7 +669,10 @@ export default function AnimeHub({
       <div className="ah-stats" aria-label="Anime catalog stats">
         <span><b>{simulcast.length}</b> simulcasting this week</span>
         <span><b>{anime.filter((t) => t.dub).length}</b> dubbed titles</span>
-        <span><b>{anime.length}</b> titles to explore</span>
+        <span>
+          <b>{explorePaged.totalResults !== null ? fmtCount(explorePaged.totalResults) : "…"}</b> anime titles
+          {genre !== "All" ? ` in ${genre}` : ""}{format === "film" ? " · films" : format === "tv" ? " · series" : ""} to explore
+        </span>
         <span><b>{watchlistAnime}</b> in your watchlist</span>
       </div>
       <div className="page-head" style={{ marginTop: 8 }}>

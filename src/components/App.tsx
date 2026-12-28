@@ -4,7 +4,24 @@ import Link from "next/link";
 import { DEFAULT_PREFS, type CustomList, type Preferences, type RatingValue, type CastMember, type FilmographyCredit, type SessionPayload, type Title, type WatchEntry } from "@/lib/types";
 import { ALL_GENRES, episodesFor } from "@/lib/catalog";
 import { moreLikeThis, recommend } from "@/lib/recommend";
-import { Art, Card, PagedGrid, Row, durationLabel, fmtTime, type CardHandlers } from "./ui";
+import {
+  Art,
+  Card,
+  LoadMoreBar,
+  PagedError,
+  Row,
+  SkeletonGrid,
+  durationLabel,
+  fmtCount,
+  fmtTime,
+  sanitizeTitleSnapshots,
+  sanitizeTitles,
+  titleSnapshotsOf,
+  useServerPaged,
+  type CardHandlers,
+  type ServerPaged,
+  type SessionWithSnapshots,
+} from "./ui";
 import Player from "./Player";
 import AnimeHub from "./AnimeHub";
 import { CastRow, PersonView } from "./CastPerson";
@@ -20,9 +37,9 @@ const api = async (path: string, init?: RequestInit) => {
 /* Defensive normalization: a partial/old session or catalog payload (e.g.
    saved before a feature shipped) must never crash the logged-in UI. */
 function normalizeSession(data: unknown): SessionPayload | null {
-  const d = data as Partial<SessionPayload> | null;
+  const d = data as Partial<SessionWithSnapshots> | null;
   if (!d || !d.user) return null;
-  return {
+  const out: SessionWithSnapshots = {
     ...(d as SessionPayload),
     preferences: { ...DEFAULT_PREFS, ...(d.preferences ?? {}) },
     history: Array.isArray(d.history) ? d.history.filter((h) => h && typeof h.titleId === "string") : [],
@@ -31,23 +48,31 @@ function normalizeSession(data: unknown): SessionPayload | null {
     lists: Array.isArray(d.lists)
       ? d.lists.filter(Boolean).map((l) => ({ ...l, titleIds: Array.isArray(l.titleIds) ? l.titleIds : [] }))
       : [],
+    titleSnapshots: sanitizeTitleSnapshots(d.titleSnapshots),
   };
+  return out;
 }
 
-function sanitizeTitles(raw: unknown): Title[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((t) => t && typeof t.id === "string" && typeof t.name === "string")
-    .map((t) => ({
-      ...t,
-      genres: Array.isArray(t.genres) ? t.genres : [],
-      cast: Array.isArray(t.cast) ? t.cast : [],
-      hues: Array.isArray(t.hues) && t.hues.length >= 2 ? t.hues : [350, 20],
-      score: typeof t.score === "number" ? t.score : 0,
-      popularity: typeof t.popularity === "number" ? t.popularity : 0,
-      year: typeof t.year === "number" ? t.year : 0,
-      synopsis: typeof t.synopsis === "string" ? t.synopsis : "",
-    })) as Title[];
+/**
+ * Merge titleSnapshots returned by watchlist/lists/history mutations (plus an
+ * optional locally-known title) into the session. Returns the same session
+ * object when nothing new arrived, so frequent progress saves don't re-render.
+ */
+function withSnapshots(
+  s: SessionPayload,
+  data: Record<string, unknown> | null | undefined,
+  local?: Title,
+): SessionPayload {
+  const incoming = sanitizeTitleSnapshots(data?.titleSnapshots);
+  if (local && !incoming[local.id]) incoming[local.id] = local;
+  const current = titleSnapshotsOf(s);
+  const fresh = Object.entries(incoming).filter(([id]) => !current[id]);
+  if (!fresh.length) return s;
+  const next: SessionWithSnapshots = {
+    ...s,
+    titleSnapshots: { ...current, ...Object.fromEntries(fresh) },
+  };
+  return next;
 }
 
 const ROW_LABELS: Record<string, string> = {
@@ -1231,8 +1256,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
   const [query, setQuery] = useState("");
   const [genre, setGenre] = useState("All");
   const [sort, setSort] = useState("popularity");
-  const [remoteResults, setRemoteResults] = useState<Title[]>([]);
-  const [searching, setSearching] = useState(false);
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [heroIdx, setHeroIdx] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -1353,26 +1377,58 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     return () => clearInterval(t);
   }, [prefs, heroTitles.length, view]);
 
-  // Remote search (debounced). NOTE: this hook must stay above the
+  // Titles saved/played from server-paginated grids may not be in the
+  // preload catalog; their snapshots (stored with the session) resolve them.
+  const snapshots = titleSnapshotsOf(session);
+  const resolveTitle = (id: string): Title | undefined => byId.get(id) ?? snapshots[id];
+  // Latest title lookup for saveProgress (stable callback, Player-friendly).
+  const titleLookupRef = useRef<Map<string, Title>>(new Map());
+  useEffect(() => {
+    const map = new Map<string, Title>(Object.entries(snapshots));
+    for (const t of catalog) map.set(t.id, t);
+    if (playing) map.set(playing.title.id, playing.title);
+    if (detail) map.set(detail.id, detail);
+    titleLookupRef.current = map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, session, playing, detail]);
+
+  // Server-paginated browse/search. NOTE: these hooks must stay above the
   // !authChecked / !session early returns below — hooks after a conditional
   // return change the hook count between signed-out and signed-in renders
   // and crash React ("Rendered more hooks than during the previous render").
   useEffect(() => {
-    const q = query.trim();
-    if (q.length < 2) {
-      setRemoteResults([]);
-      setSearching(false);
-      return;
-    }
-    setSearching(true);
-    const t = setTimeout(() => {
-      api(`/api/search?q=${encodeURIComponent(q)}`).then(({ ok, data }) => {
-        setSearching(false);
-        if (ok && Array.isArray(data.titles)) setRemoteResults(sanitizeTitles(data.titles));
-      });
-    }, 450);
+    const t = setTimeout(() => setDebouncedQuery(query.trim()), 450);
     return () => clearTimeout(t);
   }, [query]);
+
+  const browseUrl = (type: string) => (page: number) =>
+    `/api/browse?type=${type}&genre=${encodeURIComponent(genre)}&sort=${sort}&page=${page}`;
+  const moviesPaged = useServerPaged({
+    enabled: Boolean(session) && view === "movies",
+    resetKey: `movie|${genre}|${sort}|${effectiveMode}`,
+    buildUrl: browseUrl("movie"),
+  });
+  const seriesPaged = useServerPaged({
+    enabled: Boolean(session) && view === "series",
+    resetKey: `series|${genre}|${sort}|${effectiveMode}`,
+    buildUrl: browseUrl("series"),
+  });
+  const kidsPaged = useServerPaged({
+    enabled: Boolean(session) && view === "kids",
+    resetKey: `kids|${genre}|${sort}|${effectiveMode}`,
+    buildUrl: browseUrl("kids"),
+  });
+  const adultPaged = useServerPaged({
+    enabled: Boolean(session) && view === "adult" && effectiveMode === "adult",
+    resetKey: `adult|${genre}|${sort}|${effectiveMode}`,
+    buildUrl: browseUrl("adult"),
+  });
+  const searchPaged = useServerPaged({
+    enabled: Boolean(session) && debouncedQuery.length >= 2,
+    resetKey: `search|${debouncedQuery}|${effectiveMode}`,
+    buildUrl: (page) => `/api/search?q=${encodeURIComponent(debouncedQuery)}&page=${page}`,
+    keepWhenDisabled: false,
+  });
 
   const savePrefs = useCallback(
     async (patch: Partial<Preferences> & { kidsPin?: string | null; pin?: string }): Promise<boolean> => {
@@ -1390,10 +1446,14 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
 
   const toggleList = useCallback(
     async (t: Title) => {
-      const { ok, data } = await api("/api/watchlist", { method: "POST", body: JSON.stringify({ titleId: t.id }) });
+      const { ok, data } = await api("/api/watchlist", {
+        method: "POST",
+        body: JSON.stringify({ titleId: t.id, snapshot: t }),
+      });
       if (ok) {
-        setSession((s) => (s ? { ...s, watchlist: data.watchlist as string[] } : s));
-        toast((data.watchlist as string[]).includes(t.id) ? `Added “${t.name}” to My List` : `Removed “${t.name}” from My List`);
+        const watchlist = data.watchlist as string[];
+        setSession((s) => (s ? withSnapshots({ ...s, watchlist }, data, watchlist.includes(t.id) ? t : undefined) : s));
+        toast(watchlist.includes(t.id) ? `Added “${t.name}” to My List` : `Removed “${t.name}” from My List`);
       }
     },
     [toast],
@@ -1411,6 +1471,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
   );
 
   const saveProgress = useCallback((titleId: string, positionSec: number, durationSec: number, episodeLabel?: string) => {
+    const snapshot = titleLookupRef.current.get(titleId);
     setSession((s) => {
       if (!s) return s;
       const entry: WatchEntry = {
@@ -1421,24 +1482,29 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
         updatedAt: new Date().toISOString(),
         completed: durationSec > 0 && positionSec / durationSec >= 0.92,
       };
-      return { ...s, history: [entry, ...s.history.filter((h) => h.titleId !== titleId)] };
+      return withSnapshots({ ...s, history: [entry, ...s.history.filter((h) => h.titleId !== titleId)] }, null, snapshot);
     });
-    void api("/api/history", { method: "POST", body: JSON.stringify({ titleId, positionSec, durationSec, episodeLabel }) });
+    void api("/api/history", {
+      method: "POST",
+      body: JSON.stringify({ titleId, positionSec, durationSec, episodeLabel, snapshot }),
+    }).then(({ ok, data }) => {
+      if (ok) setSession((s) => (s ? withSnapshots(s, data) : s));
+    });
   }, []);
 
   const removeHistory = useCallback(async (t: Title) => {
     const { ok, data } = await api(`/api/history?titleId=${encodeURIComponent(t.id)}`, { method: "DELETE" });
-    if (ok) setSession((s) => (s ? { ...s, history: data.history as WatchEntry[] } : s));
+    if (ok) setSession((s) => (s ? withSnapshots({ ...s, history: data.history as WatchEntry[] }, data) : s));
   }, []);
 
   const createList = useCallback(
     async (name: string, t?: Title) => {
       const { ok, data } = await api("/api/lists", {
         method: "POST",
-        body: JSON.stringify({ name, titleId: t?.id }),
+        body: JSON.stringify({ name, titleId: t?.id, snapshot: t }),
       });
       if (ok) {
-        setSession((s) => (s ? { ...s, lists: data.lists as CustomList[] } : s));
+        setSession((s) => (s ? withSnapshots({ ...s, lists: data.lists as CustomList[] }, data, t) : s));
         toast(`List “${name}” created${t ? ` with “${t.name}”` : ""}.`);
       } else toast(data.error ?? "Could not create list.");
     },
@@ -1449,11 +1515,13 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     async (listId: string, t: Title) => {
       const { ok, data } = await api("/api/lists", {
         method: "PUT",
-        body: JSON.stringify({ id: listId, toggleTitleId: t.id }),
+        body: JSON.stringify({ id: listId, toggleTitleId: t.id, snapshot: t }),
       });
       if (ok) {
-        setSession((s) => (s ? { ...s, lists: data.lists as CustomList[] } : s));
         const list = (data.lists as CustomList[]).find((l) => l.id === listId);
+        setSession((s) =>
+          s ? withSnapshots({ ...s, lists: data.lists as CustomList[] }, data, list?.titleIds.includes(t.id) ? t : undefined) : s,
+        );
         toast(list?.titleIds.includes(t.id) ? `Added to “${list.name}”` : `Removed from “${list?.name}”`);
       }
     },
@@ -1548,7 +1616,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
         <div className={splash === "leaving" ? "app-reveal" : undefined}>
         <AuthScreen
           onAuthed={async (s) => {
-            setSession(s);
+            setSession(normalizeSession(s) ?? s);
             await loadCatalog();
           }}
         />
@@ -1566,20 +1634,12 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     window.scrollTo({ top: 0 });
   };
 
-  const sorted = (titles: Title[]) => {
-    const arr = [...titles];
-    if (sort === "rating") arr.sort((a, b) => b.score - a.score);
-    else if (sort === "year") arr.sort((a, b) => b.year - a.year);
-    else if (sort === "az") arr.sort((a, b) => a.name.localeCompare(b.name));
-    else arr.sort((a, b) => b.popularity - a.popularity);
-    return arr;
-  };
-  const genreFilter = (titles: Title[]) => (genre === "All" ? titles : titles.filter((t) => t.genres.includes(genre)));
-  const availableGenres = [...new Set(catalog.flatMap((t) => t.genres))].sort();
+  // Genre chips cover the full server catalog, not just the preload rows.
+  const availableGenres = [...new Set([...ALL_GENRES, ...catalog.flatMap((t) => t.genres)])].sort();
 
   const continueWatching = session.history
     .filter((h) => !h.completed && h.positionSec > 5)
-    .map((h) => byId.get(h.titleId))
+    .map((h) => resolveTitle(h.titleId))
     .filter((t): t is Title => Boolean(t));
   const trending = [...catalog].sort((a, b) => b.popularity - a.popularity);
   const hero = heroTitles[heroIdx % Math.max(1, heroTitles.length)];
@@ -1609,52 +1669,72 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     }
   };
 
-  const browseView = (title: string, sub: string, titles: Title[]) => (
-    <main className="page">
-      <div className="page-head">
-        <h1>{title}</h1>
-        <p>{sub}</p>
-      </div>
+  // Genre chips + sort + server-paginated grid, shared by Movies / Series /
+  // Kids (below the preload rows) / Adult. Genre or sort changes reset the
+  // paged hook via its resetKey; previous titles stay dimmed while loading.
+  const browseSection = (paged: ServerPaged, noun: string, sortId: string) => (
+    <>
       <div className="chips" role="group" aria-label="Genres">
         {["All", ...availableGenres].map((g) => (
-          <button key={g} className={`chip${genre === g ? " on" : ""}`} onClick={() => setGenre(g)}>
+          <button key={g} className={`chip${genre === g ? " on" : ""}`} aria-pressed={genre === g} onClick={() => setGenre(g)}>
             {g}
           </button>
         ))}
       </div>
       <div className="toolbar">
-        <label htmlFor="sort">Sort by</label>
-        <select id="sort" className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
+        <label htmlFor={sortId}>Sort by</label>
+        <select id={sortId} className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
           <option value="popularity">Most popular</option>
           <option value="rating">Highest rated</option>
           <option value="year">Newest</option>
           <option value="az">A–Z</option>
         </select>
-        <span style={{ color: "var(--muted)", fontSize: 14 }}>{genreFilter(titles).length} titles</span>
+        <span className="browse-count" aria-live="polite">
+          {paged.totalResults !== null ? (
+            <>
+              <b>{fmtCount(paged.totalResults)}</b> {noun}
+              {genre !== "All" ? ` in ${genre}` : ""}
+            </>
+          ) : paged.loading ? (
+            "Loading…"
+          ) : (
+            ""
+          )}
+        </span>
       </div>
-      {genreFilter(titles).length ? (
-        <PagedGrid titles={sorted(genreFilter(titles))} h={handlers} />
+      {paged.loading && !paged.titles.length ? (
+        <SkeletonGrid />
+      ) : paged.error && !paged.titles.length ? (
+        <PagedError message={paged.error} onRetry={paged.retry} />
+      ) : paged.titles.length ? (
+        <>
+          <div className={`grid${paged.refreshing ? " refreshing" : ""}`} aria-busy={paged.refreshing}>
+            {paged.titles.map((t) => (
+              <Card key={t.id} title={t} h={handlers} />
+            ))}
+          </div>
+          <LoadMoreBar paged={paged} noun={noun} />
+        </>
       ) : (
         <div className="empty">
           <b>Nothing here yet</b>
           Try another genre — your {effectiveMode} catalog updates as new titles land.
         </div>
       )}
+    </>
+  );
+
+  const browseView = (title: string, sub: string, paged: ServerPaged, noun: string, sortId: string) => (
+    <main className="page">
+      <div className="page-head">
+        <h1>{title}</h1>
+        <p>{sub}</p>
+      </div>
+      {browseSection(paged, noun, sortId)}
     </main>
   );
 
-  const searchResults = (() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [];
-    const local = catalog.filter(
-      (t) =>
-        t.name.toLowerCase().includes(q) ||
-        t.genres.some((g) => g.toLowerCase().includes(q)) ||
-        t.cast.some((c) => c.toLowerCase().includes(q)),
-    );
-    const seen = new Set(local.map((t) => t.id));
-    return [...local, ...remoteResults.filter((t) => !seen.has(t.id))];
-  })();
+  const searching = query.trim() !== debouncedQuery || searchPaged.loading || searchPaged.refreshing;
 
   const historyGroups = (() => {
     const groups = new Map<string, WatchEntry[]>();
@@ -1842,9 +1922,21 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
       )}
 
       {view === "movies" &&
-        browseView("Movies", "Blockbusters, classics and hidden gems — filtered for your age mode.", catalog.filter((t) => t.type === "movie"))}
+        browseView(
+          "Movies",
+          "Blockbusters, classics and hidden gems — filtered for your age mode.",
+          moviesPaged,
+          "movies",
+          "sort-movies",
+        )}
       {view === "series" &&
-        browseView("Series", "Binge-worthy shows with episode progress that follows you.", catalog.filter((t) => t.type === "series"))}
+        browseView(
+          "Series",
+          "Binge-worthy shows with episode progress that follows you.",
+          seriesPaged,
+          "series",
+          "sort-series",
+        )}
       {view === "kids" && (
         <main className="page">
           <div className="kids-hero">
@@ -1857,6 +1949,11 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
           <Row title="Loved by kids" titles={catalog.filter((t) => t.kids).sort((a, b) => b.popularity - a.popularity)} h={handlers} />
           <Row title="Family movie night" titles={catalog.filter((t) => t.kids && t.type === "movie")} h={handlers} />
           <Row title="Animated adventures" titles={catalog.filter((t) => t.kids && t.genres.includes("Animation"))} h={handlers} />
+          <div className="page-head" style={{ marginTop: 26 }}>
+            <h1 style={{ fontSize: 34 }}>Browse all kids titles</h1>
+            <p>Every family-safe title in the catalog — pick a genre or keep loading more.</p>
+          </div>
+          {browseSection(kidsPaged, "kids titles", "sort-kids")}
         </main>
       )}
       {view === "adult" &&
@@ -1867,7 +1964,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
               <p>Mature-rated movies and series (R / TV-MA), unlocked because this account is 18+. Age is self-declared at signup and can only be changed with your password.</p>
             </div>
             <div className="banner">🔞 This section contains mature themes. It never appears for kids or teen accounts, in search, or in recommendations.</div>
-            <PagedGrid titles={sorted(catalog.filter((t) => t.adult))} h={handlers} />
+            {browseSection(adultPaged, "mature titles", "sort-adult")}
           </main>
         ) : (
           <main className="page">
@@ -1896,7 +1993,19 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
         <main className="page">
           <div className="page-head">
             <h1>{query ? `Results for “${query}”` : "Search"}</h1>
-            <p>Search titles, genres and cast. Results always respect your {effectiveMode} age mode.</p>
+            <p>
+              Search titles, genres and cast — best matches first. Results always respect your {effectiveMode} age
+              mode.
+              {searchPaged.totalResults !== null && debouncedQuery.length >= 2 && (
+                <>
+                  {" "}
+                  <span className="browse-count" aria-live="polite">
+                    <b>{fmtCount(searchPaged.totalResults)}</b> result{searchPaged.totalResults === 1 ? "" : "s"} for “
+                    {debouncedQuery}”
+                  </span>
+                </>
+              )}
+            </p>
           </div>
           <div className="chips">
             {["All", ...availableGenres.slice(0, 14)].map((g) => (
@@ -1909,16 +2018,32 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
               </button>
             ))}
           </div>
-          {searching && (
-            <p style={{ padding: "0 clamp(16px,4vw,56px)", color: "var(--muted)", marginBottom: 14 }}>
+          {searching && debouncedQuery.length >= 2 && (
+            <p className="filter-note" role="status">
               Searching the full catalog…
             </p>
           )}
-          {searchResults.length ? (
-            <PagedGrid titles={sorted(searchResults)} h={handlers} />
+          {debouncedQuery.length < 2 ? (
+            <div className="empty">
+              <b>{query ? "Keep typing…" : "Start typing to search"}</b>
+              Try a title, a genre like “Sci-Fi”, or an actor&apos;s name.
+            </div>
+          ) : searchPaged.loading && !searchPaged.titles.length ? (
+            <SkeletonGrid />
+          ) : searchPaged.error && !searchPaged.titles.length ? (
+            <PagedError message={searchPaged.error} onRetry={searchPaged.retry} />
+          ) : searchPaged.titles.length ? (
+            <>
+              <div className={`grid${searching ? " refreshing" : ""}`} aria-busy={searching}>
+                {searchPaged.titles.map((t) => (
+                  <Card key={t.id} title={t} h={handlers} />
+                ))}
+              </div>
+              <LoadMoreBar paged={searchPaged} noun="results" />
+            </>
           ) : (
             <div className="empty">
-              <b>{query ? `No matches for “${query}”` : "Start typing to search"}</b>
+              <b>No matches for “{debouncedQuery}”</b>
               Try a title, a genre like “Sci-Fi”, or an actor&apos;s name.
             </div>
           )}
@@ -1931,10 +2056,10 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
             <h1>My List</h1>
             <p>Everything you saved, plus your custom lists. Synced to your account.</p>
           </div>
-          {session.watchlist.map((id) => byId.get(id)).filter(Boolean).length ? (
+          {session.watchlist.map((id) => resolveTitle(id)).filter(Boolean).length ? (
             <div className="grid">
               {session.watchlist
-                .map((id) => byId.get(id))
+                .map((id) => resolveTitle(id))
                 .filter((t): t is Title => Boolean(t))
                 .map((t) => (
                   <Card key={t.id} title={t} h={handlers} />
@@ -1966,7 +2091,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
                 onClick={async () => {
                   const { ok, data } = await api("/api/history", { method: "DELETE" });
                   if (ok) {
-                    setSession((s) => (s ? { ...s, history: data.history as WatchEntry[] } : s));
+                    setSession((s) => (s ? withSnapshots({ ...s, history: data.history as WatchEntry[] }, data) : s));
                     toast("Watch history cleared.");
                   }
                 }}
@@ -1980,7 +2105,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
               <section className="history-group" key={label}>
                 <h3>{label}</h3>
                 {entries.map((h) => {
-                  const t = byId.get(h.titleId);
+                  const t = resolveTitle(h.titleId);
                   if (!t) return null;
                   const pct = h.durationSec > 0 ? Math.min(100, Math.round((h.positionSec / h.durationSec) * 100)) : 0;
                   return (
@@ -2069,7 +2194,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
           onAddToList={(listId, t) => void toggleInCustomList(listId, t)}
           onCreateList={(name, t) => void createList(name, t)}
           onOpenCredit={(credit) => {
-            const known = catalog.find((t) => t.id === credit.titleId);
+            const known = resolveTitle(credit.titleId);
             if (known) {
               setDetail(known);
               return;
@@ -2172,6 +2297,8 @@ function ListManager({
 }) {
   const [name, setName] = useState("");
   const byId = new Map(catalog.map((t) => [t.id, t]));
+  const snapshots = titleSnapshotsOf(session);
+  const resolveTitle = (id: string): Title | undefined => byId.get(id) ?? snapshots[id];
   return (
     <div>
       <div className="toolbar">
@@ -2216,7 +2343,7 @@ function ListManager({
                       method: "PUT",
                       body: JSON.stringify({ id: list.id, name: next.trim() }),
                     });
-                    if (ok) setSession((s) => (s ? { ...s, lists: data.lists as CustomList[] } : s));
+                    if (ok) setSession((s) => (s ? withSnapshots({ ...s, lists: data.lists as CustomList[] }, data) : s));
                   }
                 }}
               >
@@ -2228,7 +2355,7 @@ function ListManager({
                   if (!window.confirm(`Delete list “${list.name}”?`)) return;
                   const { ok, data } = await api(`/api/lists?id=${encodeURIComponent(list.id)}`, { method: "DELETE" });
                   if (ok) {
-                    setSession((s) => (s ? { ...s, lists: data.lists as CustomList[] } : s));
+                    setSession((s) => (s ? withSnapshots({ ...s, lists: data.lists as CustomList[] }, data) : s));
                     toast(`List “${list.name}” deleted.`);
                   }
                 }}
@@ -2236,10 +2363,10 @@ function ListManager({
                 Delete
               </button>
             </div>
-            {list.titleIds.map((id) => byId.get(id)).filter(Boolean).length ? (
+            {list.titleIds.map((id) => resolveTitle(id)).filter(Boolean).length ? (
               <div className="list-strip">
                 {list.titleIds
-                  .map((id) => byId.get(id))
+                  .map((id) => resolveTitle(id))
                   .filter((t): t is Title => Boolean(t))
                   .map((t) => (
                     <Card key={t.id} title={t} h={handlers} />

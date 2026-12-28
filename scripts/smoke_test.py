@@ -88,6 +88,10 @@ def main():
     check("health", status == 200 and health.get("ok") is True and "country" in health, json.dumps(health))
     status, _, _ = anon.json("/api/catalog")
     check("catalog requires auth", status == 401, f"status={status}")
+    status, _, _ = anon.json("/api/browse?type=movie")
+    check("browse requires auth", status == 401, f"status={status}")
+    status, _, _ = anon.json("/api/search?q=dune")
+    check("search requires auth", status == 401, f"status={status}")
     status, _, cap = anon.json("/api/captcha")
     check("captcha issued", status == 200 and cap.get("mode") in ("builtin", "turnstile"), cap.get("mode", "?"))
 
@@ -105,6 +109,30 @@ def main():
           f"movies={sum(1 for t in titles if t['type']=='movie')} series={sum(1 for t in titles if t['type']=='series')} "
           f"anime={sum(1 for t in titles if t['type']=='anime')} kids={sum(1 for t in titles if t['kids'])} adult={sum(1 for t in titles if t['adult'])}")
 
+    # Paged browse + search over the full catalog
+    status, _, br = demo.json("/api/browse?type=movie&page=1")
+    bt = br.get("titles", [])
+    check("browse movie page1 shape",
+          status == 200 and len(bt) > 0 and br.get("page") == 1
+          and br.get("totalResults", 0) > 0 and br.get("totalPages", 0) >= 1
+          and br.get("source") in ("tmdb", "seed")
+          and (br.get("nextPage") is None or isinstance(br.get("nextPage"), int)),
+          f"status={status} titles={len(bt)} totalResults={br.get('totalResults')} "
+          f"totalPages={br.get('totalPages')} nextPage={br.get('nextPage')} source={br.get('source')}")
+    for bad in ["type=book", "sort=newest", "format=ova", "year=99"]:
+        status, _, _ = demo.json(f"/api/browse?{bad}")
+        check(f"browse invalid {bad} 400", status == 400, f"status={status}")
+    status, _, br = demo.json("/api/browse?type=anime&format=film&page=1")
+    check("browse anime film shape", status == 200 and "titles" in br
+          and br.get("totalResults", -1) >= 0, f"status={status} total={br.get('totalResults')}")
+    status, _, sr = demo.json("/api/search?q=the&page=1")
+    check("search page1 shape", status == 200 and sr.get("count") == len(sr.get("titles", []))
+          and sr.get("totalResults", 0) > 0 and sr.get("source") in ("tmdb", "seed"),
+          f"status={status} count={sr.get('count')} totalResults={sr.get('totalResults')} nextPage={sr.get('nextPage')}")
+    status, _, sr2 = demo.json("/api/search?q=the&page=2")
+    check("search page2 shape", status == 200 and sr2.get("page") == 2 and "titles" in sr2,
+          f"status={status} count={sr2.get('count')}")
+
     # History save/read + watchlist + rating + list + prefs
     tid = titles[0]["id"]
     status, _, data = demo.json("/api/history", "POST",
@@ -114,6 +142,26 @@ def main():
     check("history read (resume point)", status == 200 and any(h["titleId"] == tid for h in data["history"]))
     status, _, data = demo.json("/api/watchlist", "POST", {"titleId": tid})
     check("watchlist toggle", status == 200 and tid in data["watchlist"])
+    # Title snapshot: stored sanitized, kept after watchlist removal
+    snap_id = "tmdb-movie-999001"
+    snap = {"id": snap_id, "name": "Smoke Snapshot Film", "type": "movie", "year": 2024,
+            "maturity": "PG-13", "score": 8.1, "genres": ["Drama"], "cast": ["Ada Lovelace"],
+            "synopsis": "x" * 500, "kids": False, "adult": False, "popularity": 42,
+            "hues": [200, 260], "posterUrl": "https://image.tmdb.org/t/p/w500/smoke.jpg",
+            "backdropUrl": "https://evil.example/smoke.jpg", "source": "tmdb"}
+    status, _, data = demo.json("/api/watchlist", "POST", {"titleId": snap_id, "snapshot": snap})
+    stored = data.get("titleSnapshots", {}).get(snap_id, {})
+    check("snapshot stored sanitized", status == 200 and snap_id in data["watchlist"]
+          and stored.get("name") == "Smoke Snapshot Film"
+          and stored.get("posterUrl", "").startswith("https://image.tmdb.org/")
+          and "backdropUrl" not in stored and len(stored.get("synopsis", "")) <= 300,
+          f"status={status}")
+    status, _, data = demo.json("/api/watchlist", "POST", {"titleId": snap_id})
+    check("snapshot kept after removal", status == 200 and snap_id not in data["watchlist"]
+          and snap_id in data.get("titleSnapshots", {}))
+    status, _, data = demo.json("/api/auth/me")
+    check("session carries titleSnapshots", status == 200
+          and snap_id in data.get("titleSnapshots", {}), f"status={status}")
     status, _, data = demo.json("/api/ratings", "POST", {"titleId": tid, "value": "love"})
     check("rating save", status == 200 and data["ratings"].get(tid) == "love")
     status, _, data = demo.json("/api/lists", "POST", {"name": "Smoke List", "titleId": tid})
@@ -135,6 +183,19 @@ def main():
           f"count={len(kt)} mode={cat.get('mode')}")
     status, _, cat = kid.json("/api/catalog?q=the")
     check("kids search filtered", all(t["kids"] for t in cat.get("titles", [])))
+    status, _, br = kid.json("/api/browse?type=kids&page=1")
+    check("kids browse strictly kids", status == 200 and len(br.get("titles", [])) > 0
+          and all(t["kids"] and not t["adult"] for t in br["titles"]),
+          f"status={status} titles={len(br.get('titles', []))} total={br.get('totalResults')}")
+    status, _, br = kid.json("/api/browse?type=all&page=1")
+    check("kids browse all still strict", status == 200
+          and all(t["kids"] and not t["adult"] for t in br.get("titles", [])))
+    status, _, br = kid.json("/api/browse?type=adult&page=1")
+    check("kids browse adult empty", status == 200 and br.get("titles") == []
+          and br.get("totalResults") == 0, f"status={status} total={br.get('totalResults')}")
+    status, _, sr = kid.json("/api/search?q=the&page=1")
+    check("kids search page strict", status == 200
+          and all(t["kids"] and not t["adult"] for t in sr.get("titles", [])))
 
     # Teen account: no adult
     teen = Client()
@@ -145,6 +206,9 @@ def main():
     status, _, cat = teen.json("/api/catalog")
     check("teen catalog has no adult", status == 200 and not any(t["adult"] for t in cat.get("titles", [])),
           f"count={len(cat.get('titles', []))}")
+    status, _, br = teen.json("/api/browse?type=adult&page=1")
+    check("teen browse adult empty", status == 200 and br.get("titles") == []
+          and br.get("totalResults") == 0, f"status={status}")
 
     # Age change requires password
     status, _, data = teen.json("/api/account", "POST",

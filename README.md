@@ -115,6 +115,26 @@ Visitors whose IP country (Vercel's `x-vercel-ip-country` header, read in `src/m
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
 
+## 🔎 Browse & search API (paged, full catalog)
+
+Beyond the loaded home catalog, browse/search page through the **entire** TMDB catalog server-side (seed catalog paging when no TMDB key is configured). Both require sign-in (401 anonymous) and are age-filtered server-side.
+
+```
+GET /api/browse?type=movie|series|anime|kids|adult|all
+  &genre=<name|All>&sort=popularity|rating|year|az&page=N
+  &year=YYYY&query=&format=film|tv        (format: anime only, default tv)
+GET /api/search?q=&page=N
+-> { titles, page, nextPage, totalPages, totalResults, source }   (search adds count)
+```
+
+- Invalid `type`/`sort`/`format`/`year` → 400; `page` is clamped to 1–500 (TMDB never serves beyond page 500).
+- `totalResults`/`totalPages` are TMDB's own totals for the query (summed/maxed across merged movie+TV plans for `kids`/`all`, `totalPages` capped at 500) — i.e. pre-quality-gate catalog size. `titles` is the poster+backdrop-gated, age-filtered subset; if a page comes back thin (<20), up to 3 sequential TMDB pages are folded into one response and `nextPage` points past the last page fetched. Pages are cached 30 minutes.
+- Sorts: popularity; rating (`vote_average` with a 50-vote floor); year (release/first-air date, 10-vote floor); A–Z (original title/name). `query=` switches to TMDB search endpoints (genre/sort don't exist there; `year` still applies per kind). Search page 1 merges loaded-catalog name/genre/cast matches ahead of TMDB results; `totalResults` stays TMDB's (local extras aren't counted, and multi-search totals include people, who are filtered out of `titles`).
+- Genres map to TMDB ids per kind. TMDB's TV genre list has no Horror/Thriller/Music/Romance/History, so e.g. `type=series&genre=Horror` returns an honest empty page (`totalResults: 0`), while `type=all&genre=Romance` browses the movie half only. Anime = Animation + original language Japanese (`format=film` for anime movies).
+- Age rules: kids mode / kids section = Family (movies) and Kids|Family (TV) genres, horror/thriller/crime excluded, `include_adult=false`; teen = `include_adult=false` plus post-filter; adult = `include_adult=true`. The **adult section is mature movies only** (US certification R and above): TMDB discover has no TV adult/certification filter, so mature series can't be queried honestly and aren't faked — they still appear in general series browse for adult accounts. Non-adult accounts get an empty adult page.
+- Seed mode pages the built-in catalog 40 titles/page with the same shape (`source: "seed"`); seed anime are episodic, so `format=film` is empty there. If TMDB errors, browse/search fall back to a seed page rather than failing.
+- **Title snapshots:** `POST /api/watchlist`, `POST|PUT /api/lists` and `POST /api/history` accept an optional `snapshot` (a full `Title` object) so browse/search finds render in My List/history even when they aren't in the loaded catalog. Snapshots are sanitized server-side (id must match, fields capped, artwork only from `image.tmdb.org`), stored per user (cap 1000, oldest evicted; kept when a title is removed), returned as `titleSnapshots` in those responses and in the session payload (`/api/auth/me`, login, signup).
+
 ## 🤖 Turnstile (captcha) setup
 
 1. In the Cloudflare dashboard → Turnstile → Add widget; add your domain(s) (include `localhost` for dev).

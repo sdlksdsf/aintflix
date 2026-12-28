@@ -3,10 +3,15 @@
 // built-in seed catalog. Server-only fetching; the client only ever
 // receives mapped Title objects.
 // Attribution: This product uses the TMDB API but is not endorsed or certified by TMDB.
-import { SEED_CATALOG } from "./catalog";
-import type { AgeMode, CastMember, Episode, PersonDetail, Title } from "./types";
+import { SEED_CATALOG, ageFilter } from "./catalog";
+import type { AgeMode, CastMember, Episode, PersonDetail, Preferences, Title } from "./types";
 import { mapCastDetailed, mapPersonPayload, type TmdbPersonPayload } from "./cast";
 export { mapCastDetailed, mapPersonPayload, splitVoice, type TmdbPersonPayload } from "./cast";
+import {
+  browsePlan, browseSeed, compareTitles, emptyBrowse, searchPlan, searchSeed,
+  MAX_PAGE, type BrowseParams, type BrowseRequest, type BrowseResult,
+} from "./browse";
+export type { BrowseParams, BrowseResult } from "./browse";
 
 export function catalogMode(): "tmdb" | "seed" {
   return process.env.TMDB_ACCESS_TOKEN || process.env.TMDB_API_KEY ? "tmdb" : "seed";
@@ -110,7 +115,7 @@ async function tmdbFetch<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-type ListResponse = { results?: TmdbItem[] };
+type ListResponse = { results?: TmdbItem[]; total_pages?: number; total_results?: number; page?: number };
 
 const pages = (base: string, from: number, to: number): string[] =>
   Array.from({ length: to - from + 1 }, (_, i) => `${base}${base.includes("?") ? "&" : "?"}page=${from + i}`);
@@ -223,6 +228,164 @@ export async function searchTmdb(query: string): Promise<Title[]> {
     }
   }
   return out;
+}
+
+/* ---------------- Paged browse + search (full TMDB catalog) ---------------- */
+
+// One browse/search page. TMDB serves 20 rows/page; after the poster+
+// backdrop quality gate and age post-filter a page can come back thin, so
+// up to 3 sequential TMDB pages are folded into one response page (still
+// >= ~20 titles whenever TMDB has them) and nextPage points past the last
+// page actually fetched. Totals are TMDB's own total_results (summed across
+// merged movie+TV plans) and total_pages (max, capped at 500 — TMDB never
+// serves beyond page 500), i.e. pre-quality-gate counts: honest catalog
+// size, while `titles` is the gated/filtered subset of the fetched pages.
+// Results cached 30m per params+mode+cap.
+const browseCache = globalThis as unknown as {
+  __aintflixBrowse?: Map<string, { at: number; result: BrowseResult }>;
+};
+const BROWSE_CACHE_MS = 30 * 60_000;
+const MIN_PAGE_TITLES = 20;
+const MAX_FETCH_PAGES = 3;
+
+async function fetchBrowsePages(
+  planForPage: (page: number) => BrowseRequest[],
+  startPage: number,
+  mode: AgeMode,
+  maturityCap: Preferences["maturityCap"],
+  opts: { sortMergedBy?: BrowseParams["sort"]; animeOnly?: boolean; markAdult?: boolean },
+): Promise<BrowseResult> {
+  const seen = new Set<string>();
+  let titles: Title[] = [];
+  let totalResults = 0;
+  let totalPages = 0;
+  let lastFetched = startPage - 1;
+  let merged = false;
+
+  for (let round = 0; round < MAX_FETCH_PAGES; round++) {
+    const page = startPage + round;
+    if (page > MAX_PAGE) break;
+    const plan = planForPage(page);
+    if (plan.length === 0) break;
+    merged = merged || plan.length > 1;
+    const settled = await Promise.allSettled(plan.map((r) => tmdbFetch<ListResponse>(r.path)));
+    if (settled.every((r) => r.status === "rejected")) {
+      // Whole round failed (network/key): surface it so the route can fall
+      // back to the seed catalog instead of showing a fake empty page.
+      throw (settled[0] as PromiseRejectedResult).reason;
+    }
+    lastFetched = page;
+    let roundRows = 0;
+    settled.forEach((result, j) => {
+      if (result.status !== "fulfilled") return;
+      const data = result.value;
+      if (round === 0) {
+        totalResults += data.total_results ?? 0;
+        totalPages = Math.max(totalPages, data.total_pages ?? 0);
+      }
+      for (const item of data.results ?? []) {
+        roundRows++;
+        if (!item.poster_path || !item.backdrop_path) continue; // quality gate
+        const kind = plan[j].kind === "multi" ? item.media_type : plan[j].kind;
+        if (kind !== "movie" && kind !== "tv") continue; // drops people in multi
+        const t = mapItem(item, kind);
+        if (opts.animeOnly && t.type !== "anime") continue;
+        if (opts.markAdult) { t.adult = true; if (t.maturity !== "R") t.maturity = "R"; }
+        if (!seen.has(t.id)) {
+          seen.add(t.id);
+          titles.push(t);
+        }
+      }
+    });
+    titles = ageFilter(titles, mode, maturityCap);
+    if (titles.length >= MIN_PAGE_TITLES || roundRows === 0) break;
+    if (page >= Math.min(totalPages, MAX_PAGE)) break;
+  }
+
+  totalPages = Math.min(totalPages, MAX_PAGE);
+  // Single-kind discover/search already arrives in TMDB order; merged
+  // movie+TV pages are interleaved by the requested sort.
+  if (merged && opts.sortMergedBy) titles.sort(compareTitles(opts.sortMergedBy));
+  return {
+    titles,
+    page: startPage,
+    nextPage: lastFetched >= startPage && lastFetched < totalPages ? lastFetched + 1 : null,
+    totalPages,
+    totalResults,
+    source: "tmdb",
+  };
+}
+
+function cachedBrowse(key: string): BrowseResult | null {
+  const hit = browseCache.__aintflixBrowse?.get(key);
+  if (hit && Date.now() - hit.at < BROWSE_CACHE_MS) return structuredClone(hit.result);
+  return null;
+}
+function storeBrowse(key: string, result: BrowseResult): BrowseResult {
+  browseCache.__aintflixBrowse ??= new Map();
+  if (browseCache.__aintflixBrowse.size > 500) browseCache.__aintflixBrowse.clear();
+  browseCache.__aintflixBrowse.set(key, { at: Date.now(), result: structuredClone(result) });
+  return result;
+}
+
+/**
+ * Paged browse over the full TMDB catalog (discover, or search endpoints
+ * when params.query is set). Seed mode pages the built-in catalog instead.
+ * Empty plan (adult section for non-adult, genre TMDB lacks for the kind)
+ * returns a legitimate empty page with totalResults 0.
+ */
+export async function browseTmdb(
+  params: BrowseParams,
+  mode: AgeMode,
+  maturityCap: Preferences["maturityCap"] = "all",
+): Promise<BrowseResult> {
+  if (catalogMode() === "seed") return browseSeed(SEED_CATALOG, params, mode, maturityCap);
+  if (browsePlan(params, mode).length === 0) return emptyBrowse(params.page, "tmdb");
+  const key = `browse:${JSON.stringify(params)}:${mode}:${maturityCap}`;
+  const hit = cachedBrowse(key);
+  if (hit) return hit;
+  const result = await fetchBrowsePages(
+    (page) => browsePlan(params, mode, page),
+    params.page,
+    mode,
+    maturityCap,
+    {
+      // Query results keep TMDB relevance order per kind; merged kinds
+      // interleave by popularity. Discover merges use the requested sort.
+      sortMergedBy: params.query ? "popularity" : params.sort,
+      // TMDB search can't filter to anime; post-filter search results.
+      // (Totals then remain TMDB's pre-filter search totals.)
+      animeOnly: params.type === "anime" && Boolean(params.query),
+      // Adult section is queried as US cert >= R; label it as such even
+      // when TMDB's own `adult` flag is false.
+      markAdult: params.type === "adult" && !params.query,
+    },
+  );
+  return storeBrowse(key, result);
+}
+
+/**
+ * One page of /search/multi. Totals are TMDB's (they include people, who
+ * are filtered out of `titles`). Seed mode searches the built-in catalog.
+ */
+export async function searchTmdbPage(
+  q: string,
+  page: number,
+  mode: AgeMode,
+  maturityCap: Preferences["maturityCap"] = "all",
+): Promise<BrowseResult> {
+  if (catalogMode() === "seed") return searchSeed(SEED_CATALOG, q, page, mode, maturityCap);
+  const key = `search:${q.toLowerCase()}:${page}:${mode}:${maturityCap}`;
+  const hit = cachedBrowse(key);
+  if (hit) return hit;
+  const result = await fetchBrowsePages(
+    (p) => [searchPlan(q, p, mode)],
+    page,
+    mode,
+    maturityCap,
+    {},
+  );
+  return storeBrowse(key, result);
 }
 
 /* ---------------- Real title details + episodes ---------------- */

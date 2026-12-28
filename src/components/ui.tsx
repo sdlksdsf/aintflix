@@ -1,6 +1,6 @@
 "use client";
-import { useRef, useState } from "react";
-import type { Title } from "@/lib/types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { SessionPayload, Title } from "@/lib/types";
 
 export const typeLabel = (t: Title) => (t.type === "movie" ? "Movie" : t.type === "series" ? "Series" : "Anime");
 export const durationLabel = (t: Title) =>
@@ -238,5 +238,359 @@ export function PagedGrid({ titles, h, pageSize = 60 }: { titles: Title[]; h: Ca
         </div>
       )}
     </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Server pagination (GET /api/browse, GET /api/search)                */
+/* Response contract: { titles, page, nextPage, totalPages,            */
+/* totalResults, source }. Page 1 + page 2 load up front (~40 titles); */
+/* Load More appends nextPage. Stale responses are aborted/ignored.    */
+/* ------------------------------------------------------------------ */
+
+const countFmt = new Intl.NumberFormat("en-US");
+/** Accurate, grouped count: 425318 -> "425,318". */
+export const fmtCount = (n: number) => countFmt.format(Math.max(0, Math.round(n)));
+
+/** Defensive title-list cleanup: a partial payload must never crash a grid. */
+export function sanitizeTitles(raw: unknown): Title[] {
+  return (Array.isArray(raw) ? raw : [])
+    .filter((t) => t && typeof t.id === "string" && typeof t.name === "string")
+    .map((t) => ({
+      ...t,
+      genres: Array.isArray(t.genres) ? t.genres : [],
+      cast: Array.isArray(t.cast) ? t.cast : [],
+      hues: Array.isArray(t.hues) && t.hues.length >= 2 ? t.hues : [350, 20],
+      score: typeof t.score === "number" ? t.score : 0,
+      popularity: typeof t.popularity === "number" ? t.popularity : 0,
+      year: typeof t.year === "number" ? t.year : 0,
+      synopsis: typeof t.synopsis === "string" ? t.synopsis : "",
+    })) as Title[];
+}
+
+/**
+ * Title snapshots saved with watchlist/lists/history, so titles that are
+ * not in the preload catalog still resolve in My List / Continue Watching.
+ * Read defensively: older sessions/backends may not carry the field yet.
+ */
+export type SessionWithSnapshots = SessionPayload & { titleSnapshots?: Record<string, Title> };
+
+export function titleSnapshotsOf(session: SessionPayload | null | undefined): Record<string, Title> {
+  const raw = (session as SessionWithSnapshots | null | undefined)?.titleSnapshots;
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+
+export function sanitizeTitleSnapshots(raw: unknown): Record<string, Title> {
+  const out: Record<string, Title> = {};
+  const values =
+    raw && typeof raw === "object" && !Array.isArray(raw) ? Object.values(raw as Record<string, unknown>) : [];
+  for (const value of values) {
+    const t = sanitizeTitles([value])[0];
+    if (t) out[t.id] = t;
+  }
+  return out;
+}
+
+interface PagedResponse {
+  titles: Title[];
+  nextPage: number | null;
+  totalPages: number | null;
+  totalResults: number | null;
+  source?: string;
+}
+
+async function fetchPagedPage(url: string, signal: AbortSignal): Promise<PagedResponse> {
+  const res = await fetch(url, { signal, headers: { accept: "application/json" } });
+  const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok || !data || !Array.isArray(data.titles)) {
+    throw new Error(
+      typeof data?.error === "string" ? data.error : `Could not load titles (${res.status}). Please try again.`,
+    );
+  }
+  return {
+    titles: sanitizeTitles(data.titles),
+    nextPage: typeof data.nextPage === "number" ? data.nextPage : null,
+    totalPages: typeof data.totalPages === "number" ? data.totalPages : null,
+    totalResults: typeof data.totalResults === "number" ? data.totalResults : null,
+    source: typeof data.source === "string" ? data.source : undefined,
+  };
+}
+
+const dedupeById = (titles: Title[]): Title[] => {
+  const seen = new Set<string>();
+  return titles.filter((t) => (seen.has(t.id) ? false : (seen.add(t.id), true)));
+};
+
+export interface ServerPaged {
+  titles: Title[];
+  /** Accurate server total for the current query (null until first load). */
+  totalResults: number | null;
+  totalPages: number | null;
+  source?: string;
+  /** First load for this key with nothing to show yet -> skeleton grid. */
+  loading: boolean;
+  /** Reset key changed; previous titles stay visible (dimmed) meanwhile. */
+  refreshing: boolean;
+  loadingMore: boolean;
+  /** Initial/refresh load failed. Titles may still hold the previous set. */
+  error: string | null;
+  /** Load More failed; hasMore stays true so the button retries that page. */
+  moreError: string | null;
+  hasMore: boolean;
+  loadMore: () => void;
+  retry: () => void;
+}
+
+export function useServerPaged(opts: {
+  enabled: boolean;
+  /** Any change reloads from page 1 (genre/sort/query/age-mode/...). */
+  resetKey: string;
+  buildUrl: (page: number) => string;
+  /** Keep loaded pages when disabled (browse views) vs clear (search). */
+  keepWhenDisabled?: boolean;
+}): ServerPaged {
+  const { enabled, resetKey, keepWhenDisabled = true } = opts;
+  const buildUrlRef = useRef(opts.buildUrl);
+  buildUrlRef.current = opts.buildUrl;
+
+  const [titles, setTitles] = useState<Title[]>([]);
+  const [totalResults, setTotalResults] = useState<number | null>(null);
+  const [totalPages, setTotalPages] = useState<number | null>(null);
+  const [source, setSource] = useState<string | undefined>(undefined);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [moreError, setMoreError] = useState<string | null>(null);
+  const [nextPage, setNextPage] = useState<number | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+
+  const genRef = useRef(0); // stale-response guard
+  const loadedKeyRef = useRef<string | null>(null);
+  const handledRetryRef = useRef(0);
+  const titlesRef = useRef<Title[]>([]);
+  titlesRef.current = titles;
+  const nextPageRef = useRef<number | null>(null);
+  nextPageRef.current = nextPage;
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    if (!enabled) {
+      if (!keepWhenDisabled) {
+        genRef.current++;
+        loadedKeyRef.current = null;
+        setTitles([]);
+        setTotalResults(null);
+        setTotalPages(null);
+        setNextPage(null);
+        setError(null);
+        setMoreError(null);
+        setLoading(false);
+        setRefreshing(false);
+        setLoadingMore(false);
+        busyRef.current = false;
+      }
+      return;
+    }
+    // Re-enabling with the same key (returning to a browse view) keeps the
+    // pages already loaded instead of refetching from page 1.
+    if (handledRetryRef.current === retryTick && loadedKeyRef.current === resetKey) return;
+    handledRetryRef.current = retryTick;
+
+    const gen = ++genRef.current;
+    const ctrl = new AbortController();
+    const hadTitles = titlesRef.current.length > 0;
+    busyRef.current = true;
+    setLoading(!hadTitles);
+    setRefreshing(hadTitles);
+    setLoadingMore(false); // a stale Load More may still be in flight
+    setError(null);
+    setMoreError(null);
+
+    (async () => {
+      try {
+        const first = await fetchPagedPage(buildUrlRef.current(1), ctrl.signal);
+        if (gen !== genRef.current) return;
+        let merged = dedupeById(first.titles);
+        let next = first.nextPage;
+        let moreErr: string | null = null;
+        if (next !== null) {
+          try {
+            const second = await fetchPagedPage(buildUrlRef.current(next), ctrl.signal);
+            if (gen !== genRef.current) return;
+            merged = dedupeById([...merged, ...second.titles]);
+            next = second.nextPage;
+          } catch (e) {
+            if (gen !== genRef.current || (e instanceof DOMException && e.name === "AbortError")) return;
+            // Page 1 is still useful; Load More retries the failed page.
+            moreErr = e instanceof Error ? e.message : "Could not load more titles.";
+          }
+        }
+        loadedKeyRef.current = resetKey;
+        setTitles(merged);
+        setTotalResults(first.totalResults ?? merged.length);
+        setTotalPages(first.totalPages);
+        setSource(first.source);
+        setNextPage(next);
+        setMoreError(moreErr);
+      } catch (e) {
+        if (gen !== genRef.current || (e instanceof DOMException && e.name === "AbortError")) return;
+        setError(e instanceof Error ? e.message : "Could not load titles. Please try again.");
+      } finally {
+        if (gen === genRef.current) {
+          busyRef.current = false;
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    })();
+
+    return () => ctrl.abort();
+    // buildUrl is read through a ref; resetKey captures everything it varies by.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, resetKey, keepWhenDisabled, retryTick]);
+
+  const loadMore = useCallback(() => {
+    const page = nextPageRef.current;
+    if (page === null || busyRef.current) return;
+    const gen = genRef.current;
+    const ctrl = new AbortController();
+    busyRef.current = true;
+    setLoadingMore(true);
+    setMoreError(null);
+    (async () => {
+      try {
+        const data = await fetchPagedPage(buildUrlRef.current(page), ctrl.signal);
+        if (gen !== genRef.current) return;
+        setTitles((cur) => dedupeById([...cur, ...data.titles]));
+        setNextPage(data.nextPage);
+        if (data.totalResults !== null) setTotalResults(data.totalResults);
+        if (data.totalPages !== null) setTotalPages(data.totalPages);
+      } catch (e) {
+        if (gen !== genRef.current || (e instanceof DOMException && e.name === "AbortError")) return;
+        setMoreError(e instanceof Error ? e.message : "Could not load more titles.");
+      } finally {
+        if (gen === genRef.current) {
+          busyRef.current = false;
+          setLoadingMore(false);
+        }
+      }
+    })();
+  }, []);
+
+  const retry = useCallback(() => {
+    loadedKeyRef.current = null;
+    setRetryTick((t) => t + 1);
+  }, []);
+
+  return {
+    titles,
+    totalResults,
+    totalPages,
+    source,
+    loading,
+    refreshing,
+    loadingMore,
+    error,
+    moreError,
+    hasMore: nextPage !== null,
+    loadMore,
+    retry,
+  };
+}
+
+/** Skeleton grid with the same card aspect as the real grid (no layout shift). */
+export function SkeletonGrid({
+  count = 20,
+  portrait = false,
+  className = "grid",
+}: {
+  count?: number;
+  portrait?: boolean;
+  className?: string;
+}) {
+  return (
+    <div className={className} aria-label="Loading titles" aria-busy="true">
+      {Array.from({ length: count }).map((_, i) => (
+        <div key={i} className={`skeleton${portrait ? " portrait" : ""}`} />
+      ))}
+    </div>
+  );
+}
+
+export function PagedError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="empty paged-error" role="alert">
+      <b>Something went wrong</b>
+      {message}
+      <div>
+        <button className="btn btn-ghost btn-sm" onClick={onRetry}>
+          ↻ Retry
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Footer under a server-paginated grid: refresh/more errors with retry,
+ * Load More with spinner, and an honest "Showing X of Y" count.
+ */
+export function LoadMoreBar({
+  paged,
+  buttonClassName = "btn btn-ghost",
+  noun = "titles",
+  showingCount,
+}: {
+  paged: ServerPaged;
+  buttonClassName?: string;
+  noun?: string;
+  /** When a client-side filter hides some loaded titles, pass the visible count. */
+  showingCount?: number;
+}) {
+  if (!paged.titles.length && !paged.error) return null;
+  return (
+    <div className="load-more">
+      {paged.error && paged.titles.length > 0 && (
+        <span className="more-error" role="alert">
+          {paged.error}{" "}
+          <button className="linklike" onClick={paged.retry}>
+            Retry
+          </button>
+        </span>
+      )}
+      {paged.moreError && (
+        <span className="more-error" role="alert">
+          {paged.moreError}
+        </span>
+      )}
+      {paged.hasMore ? (
+        <button className={buttonClassName} onClick={paged.loadMore} disabled={paged.loadingMore || paged.refreshing}>
+          {paged.loadingMore ? (
+            <>
+              <span className="spinner" aria-hidden /> Loading more…
+            </>
+          ) : paged.moreError ? (
+            "↻ Retry loading more"
+          ) : (
+            "Load more"
+          )}
+        </button>
+      ) : null}
+      <span aria-live="polite">
+        {showingCount !== undefined && showingCount !== paged.titles.length ? (
+          <>
+            Showing {fmtCount(showingCount)} matching · {fmtCount(paged.titles.length)} loaded
+            {paged.totalResults !== null ? ` of ${fmtCount(paged.totalResults)} ${noun}` : ""}
+          </>
+        ) : (
+          <>
+            Showing {fmtCount(paged.titles.length)}
+            {paged.totalResults !== null ? ` of ${fmtCount(paged.totalResults)} ${noun}` : ` ${noun}`}
+          </>
+        )}
+        {!paged.hasMore && paged.titles.length > 0 ? " — that's everything" : ""}
+      </span>
+    </div>
   );
 }
