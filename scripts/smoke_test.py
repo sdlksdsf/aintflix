@@ -129,6 +129,12 @@ def main():
     check("search page1 shape", status == 200 and sr.get("count") == len(sr.get("titles", []))
           and sr.get("totalResults", 0) > 0 and sr.get("source") in ("tmdb", "seed"),
           f"status={status} count={sr.get('count')} totalResults={sr.get('totalResults')} nextPage={sr.get('nextPage')}")
+    # Global browse pages run past TMDB's 500-per-query cap (deep paging);
+    # seed mode just returns an empty page with the global page echoed.
+    status, _, br600 = demo.json("/api/browse?type=movie&page=600")
+    check("browse global page 600 shape", status == 200 and br600.get("page") == 600
+          and "titles" in br600 and br600.get("nextPage") is None,
+          f"status={status} page={br600.get('page')} total={br600.get('totalResults')}")
     status, _, sr2 = demo.json("/api/search?q=the&page=2")
     check("search page2 shape", status == 200 and sr2.get("page") == 2 and "titles" in sr2,
           f"status={status} count={sr2.get('count')}")

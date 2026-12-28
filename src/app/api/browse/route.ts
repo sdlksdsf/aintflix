@@ -12,7 +12,9 @@ export const dynamic = "force-dynamic";
 // GET /api/browse?type=movie|series|anime|kids|adult|all&genre=<name|All>
 //   &sort=popularity|rating|year|az&page=N&year=YYYY&query=&format=film|tv
 // -> { titles, page, nextPage, totalPages, totalResults, source }
-// Invalid type/sort/format/year -> 400. Page clamped 1..500. Anon -> 401.
+// Invalid type/sort/format/year -> 400. Page is a global page across
+// year buckets, clamped 1..25000 (explicit year/query: TMDB 500 cap).
+// Anon -> 401.
 // Age rules are enforced in the TMDB plan AND by post-filter here, so a
 // kids/teen account can never receive adult titles from this API.
 export async function GET(req: Request) {

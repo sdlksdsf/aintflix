@@ -8,8 +8,10 @@ import type { AgeMode, CastMember, Episode, PersonDetail, Preferences, Title } f
 import { mapCastDetailed, mapPersonPayload, type TmdbPersonPayload } from "./cast";
 export { mapCastDetailed, mapPersonPayload, splitVoice, type TmdbPersonPayload } from "./cast";
 import {
-  browsePlan, browseSeed, compareTitles, emptyBrowse, searchPlan, searchSeed,
-  MAX_PAGE, type BrowseParams, type BrowseRequest, type BrowseResult,
+  browsePlan, browseSeed, bucketRequest, bucketSpecs, bucketTotals,
+  compareTitles, emptyBrowse, hasBucketAfter, locateBucketPage,
+  searchPlan, searchSeed, TMDB_MAX_PAGE,
+  type BrowseParams, type BrowseRequest, type BrowseResult, type YearBucket,
 } from "./browse";
 export type { BrowseParams, BrowseResult } from "./browse";
 
@@ -110,6 +112,7 @@ async function tmdbFetch<T>(path: string): Promise<T> {
   const res = await fetch(url, {
     headers: token ? { Authorization: `Bearer ${token}`, accept: "application/json" } : { accept: "application/json" },
     next: { revalidate: 3600 },
+    signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) throw new Error(`TMDB ${res.status} for ${path.split("?")[0]}`);
   return res.json() as Promise<T>;
@@ -236,11 +239,13 @@ export async function searchTmdb(query: string): Promise<Title[]> {
 // backdrop quality gate and age post-filter a page can come back thin, so
 // up to 3 sequential TMDB pages are folded into one response page (still
 // >= ~20 titles whenever TMDB has them) and nextPage points past the last
-// page actually fetched. Totals are TMDB's own total_results (summed across
-// merged movie+TV plans) and total_pages (max, capped at 500 — TMDB never
-// serves beyond page 500), i.e. pre-quality-gate counts: honest catalog
-// size, while `titles` is the gated/filtered subset of the fetched pages.
-// Results cached 30m per params+mode+cap.
+// page actually fetched. Deep browse (no query/year) partitions discover
+// by release/first-air year buckets — see browse.ts — so totals are the
+// sum of TMDB's own per-bucket total_results/total_pages and global pages
+// run far past TMDB's 500-per-query cap. Totals are pre-quality-gate
+// counts: honest catalog size, while `titles` is the gated/filtered
+// subset of the fetched pages. Results cached 30m per params+mode+cap;
+// bucket metadata cached 6h.
 const browseCache = globalThis as unknown as {
   __aintflixBrowse?: Map<string, { at: number; result: BrowseResult }>;
 };
@@ -253,8 +258,18 @@ async function fetchBrowsePages(
   startPage: number,
   mode: AgeMode,
   maturityCap: Preferences["maturityCap"],
-  opts: { sortMergedBy?: BrowseParams["sort"]; animeOnly?: boolean; markAdult?: boolean },
+  opts: {
+    sortMergedBy?: BrowseParams["sort"]; animeOnly?: boolean; markAdult?: boolean;
+    /** Last fetchable page in this plan's page space (bucket size). */
+    pageLimit?: number;
+    totalResultsOverride?: number;
+    totalPagesOverride?: number;
+    /** Response `page` when it differs from startPage (global page). */
+    responsePage?: number;
+    nextPageFor?: (lastFetched: number) => number | null;
+  },
 ): Promise<BrowseResult> {
+  const pageLimit = opts.pageLimit ?? TMDB_MAX_PAGE;
   const seen = new Set<string>();
   let titles: Title[] = [];
   let totalResults = 0;
@@ -264,7 +279,7 @@ async function fetchBrowsePages(
 
   for (let round = 0; round < MAX_FETCH_PAGES; round++) {
     const page = startPage + round;
-    if (page > MAX_PAGE) break;
+    if (page > pageLimit) break;
     const plan = planForPage(page);
     if (plan.length === 0) break;
     merged = merged || plan.length > 1;
@@ -299,17 +314,21 @@ async function fetchBrowsePages(
     });
     titles = ageFilter(titles, mode, maturityCap);
     if (titles.length >= MIN_PAGE_TITLES || roundRows === 0) break;
-    if (page >= Math.min(totalPages, MAX_PAGE)) break;
+    if (page >= Math.min(totalPages, pageLimit)) break;
   }
 
-  totalPages = Math.min(totalPages, MAX_PAGE);
+  totalPages = Math.min(totalPages, TMDB_MAX_PAGE);
+  if (opts.totalResultsOverride !== undefined) totalResults = opts.totalResultsOverride;
+  if (opts.totalPagesOverride !== undefined) totalPages = opts.totalPagesOverride;
   // Single-kind discover/search already arrives in TMDB order; merged
   // movie+TV pages are interleaved by the requested sort.
   if (merged && opts.sortMergedBy) titles.sort(compareTitles(opts.sortMergedBy));
   return {
     titles,
-    page: startPage,
-    nextPage: lastFetched >= startPage && lastFetched < totalPages ? lastFetched + 1 : null,
+    page: opts.responsePage ?? startPage,
+    nextPage: opts.nextPageFor
+      ? (lastFetched >= startPage ? opts.nextPageFor(lastFetched) : null)
+      : lastFetched >= startPage && lastFetched < totalPages ? lastFetched + 1 : null,
     totalPages,
     totalResults,
     source: "tmdb",
@@ -328,6 +347,118 @@ function storeBrowse(key: string, result: BrowseResult): BrowseResult {
   return result;
 }
 
+
+/* ---- Year-bucket metadata (deep paging) ---- */
+
+const bucketCache = globalThis as unknown as {
+  __aintflixBuckets?: Map<string, { at: number; buckets: YearBucket[] }>;
+  __aintflixBucketWarmup?: Map<string, Promise<YearBucket[]>>;
+};
+const BUCKET_CACHE_MS = 6 * 60 * 60_000;
+
+/**
+ * Fetch page 1 of every year bucket (batched, one retry round) to learn
+ * TMDB's per-bucket totals. ~78 requests single-kind, ~156 for kids/all;
+ * cached 6h and deduped across concurrent first requests. Any bucket
+ * still failing after the retry throws, so the caller falls back to
+ * single-query browse instead of serving wrong totals/page mapping.
+ */
+async function bucketMetadata(
+  params: BrowseParams,
+  mode: AgeMode,
+  maturityCap: Preferences["maturityCap"],
+): Promise<YearBucket[]> {
+  const key = `buckets:${params.type}:${params.genre ?? ""}:${params.sort}:${params.format}:${mode}:${maturityCap}`;
+  bucketCache.__aintflixBuckets ??= new Map();
+  bucketCache.__aintflixBucketWarmup ??= new Map();
+  const hit = bucketCache.__aintflixBuckets.get(key);
+  if (hit && Date.now() - hit.at < BUCKET_CACHE_MS) return hit.buckets;
+  const inflight = bucketCache.__aintflixBucketWarmup.get(key);
+  if (inflight) return inflight;
+
+  const warmup = (async (): Promise<YearBucket[]> => {
+    const specs = bucketSpecs(params).filter(
+      (spec) => bucketRequest(params, mode, spec, 1) !== null,
+    );
+    const buckets: YearBucket[] = new Array(specs.length);
+    const fetchOne = async (i: number): Promise<void> => {
+      const req = bucketRequest(params, mode, specs[i], 1)!;
+      const data = await tmdbFetch<ListResponse>(req.path);
+      buckets[i] = {
+        ...specs[i],
+        pages: Math.min(TMDB_MAX_PAGE, data.total_pages ?? 0),
+        total: data.total_results ?? 0,
+      };
+    };
+    let pending = specs.map((_, i) => i);
+    for (let attempt = 0; attempt < 2 && pending.length > 0; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
+      const failed: number[] = [];
+      const BATCH = 12;
+      for (let i = 0; i < pending.length; i += BATCH) {
+        const batch = pending.slice(i, i + BATCH);
+        const settled = await Promise.allSettled(batch.map(fetchOne));
+        settled.forEach((result, j) => {
+          if (result.status === "rejected") failed.push(batch[j]);
+        });
+      }
+      pending = failed;
+    }
+    if (pending.length > 0) {
+      throw new Error(`TMDB bucket warmup failed for ${pending.length}/${specs.length} buckets`);
+    }
+    if (bucketCache.__aintflixBuckets!.size > 200) bucketCache.__aintflixBuckets!.clear();
+    bucketCache.__aintflixBuckets!.set(key, { at: Date.now(), buckets });
+    const { totalPages, totalResults } = bucketTotals(buckets);
+    console.info(
+      `[AintFlix] Deep browse buckets ${params.type}/${params.genre ?? "all"}/${params.sort}: ` +
+        `${totalResults} titles across ${totalPages} pages (${buckets.length} year buckets)`,
+    );
+    return buckets;
+  })();
+  bucketCache.__aintflixBucketWarmup.set(key, warmup);
+  try {
+    return await warmup;
+  } finally {
+    bucketCache.__aintflixBucketWarmup.delete(key);
+  }
+}
+
+/** Deep browse: global page -> year bucket -> TMDB page in bucket.
+ *  Thin-page folding stays inside the bucket; nextPage is global. */
+async function deepBrowseTmdb(
+  params: BrowseParams,
+  mode: AgeMode,
+  maturityCap: Preferences["maturityCap"],
+): Promise<BrowseResult> {
+  const buckets = await bucketMetadata(params, mode, maturityCap);
+  const { totalPages, totalResults } = bucketTotals(buckets);
+  const loc = locateBucketPage(buckets, params.page);
+  if (!loc) {
+    return { titles: [], page: params.page, nextPage: null, totalPages, totalResults, source: "tmdb" };
+  }
+  return fetchBrowsePages(
+    (page) => {
+      const req = bucketRequest(params, mode, loc.bucket, page);
+      return req ? [req] : [];
+    },
+    loc.pageInBucket,
+    mode,
+    maturityCap,
+    {
+      markAdult: params.type === "adult",
+      pageLimit: Math.min(TMDB_MAX_PAGE, loc.bucket.pages),
+      totalResultsOverride: totalResults,
+      totalPagesOverride: totalPages,
+      responsePage: params.page,
+      nextPageFor: (lastFetched) =>
+        lastFetched < loc.bucket.pages || hasBucketAfter(buckets, loc.index)
+          ? loc.bucketStartPage + lastFetched
+          : null,
+    },
+  );
+}
+
 /**
  * Paged browse over the full TMDB catalog (discover, or search endpoints
  * when params.query is set). Seed mode pages the built-in catalog instead.
@@ -344,6 +475,16 @@ export async function browseTmdb(
   const key = `browse:${JSON.stringify(params)}:${mode}:${maturityCap}`;
   const hit = cachedBrowse(key);
   if (hit) return hit;
+  // Deep paging for plain discover browse; explicit year/query keep the
+  // single-query path (search totals stay TMDB-capped, documented).
+  if (!params.query && !params.year) {
+    try {
+      return storeBrowse(key, await deepBrowseTmdb(params, mode, maturityCap));
+    } catch (err) {
+      console.error("[AintFlix] Deep browse failed, falling back to single-query browse:", err);
+      if (params.page > TMDB_MAX_PAGE) throw err;
+    }
+  }
   const result = await fetchBrowsePages(
     (page) => browsePlan(params, mode, page),
     params.page,

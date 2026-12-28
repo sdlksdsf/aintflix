@@ -3,8 +3,10 @@
 // Run: node scripts/test_browse.mjs
 import assert from "node:assert";
 import {
-  BrowseParamError, browsePlan, browseSeed, canonicalGenre, clampPage,
-  genreIdFor, parseBrowseParams, parseSearchParams, searchPlan, searchSeed,
+  BrowseParamError, browsePlan, browseSeed, bucketRequest, bucketSpecs,
+  bucketTotals, bucketYears, canonicalGenre, clampPage, genreIdFor,
+  hasBucketAfter, locateBucketPage, parseBrowseParams, parseSearchParams,
+  searchPlan, searchSeed,
 } from "../src/lib/browse.ts";
 import { mergeTitleSnapshots, sanitizeTitleSnapshot } from "../src/lib/types.ts";
 
@@ -34,13 +36,15 @@ ok("invalid type/sort/format/year rejected (400 upstream)", () => {
   }
 });
 
-ok("page clamped 1..500", () => {
+ok("page clamped: browse global 1..25000, search 1..500", () => {
   assert.equal(clampPage("0"), 1);
   assert.equal(clampPage("-3"), 1);
   assert.equal(clampPage("abc"), 1);
   assert.equal(clampPage("7"), 7);
-  assert.equal(clampPage("9999"), 500);
-  assert.equal(parseBrowseParams(sp("page=501")).page, 500);
+  assert.equal(clampPage("9999"), 9999);
+  assert.equal(clampPage("99999"), 25000);
+  assert.equal(parseBrowseParams(sp("page=600")).page, 600); // past TMDB cap: deep paging
+  assert.equal(parseBrowseParams(sp("page=99999")).page, 25000);
   assert.deepEqual(parseSearchParams(sp("q= dune &page=999")), { q: "dune", page: 500 });
 });
 
@@ -145,6 +149,73 @@ ok("query uses search endpoints, year per kind, genre/sort ignored", () => {
   assert.equal(plan("type=kids&query=bluey").length, 2);
   assert.match(searchPlan("dune", 2, "teen").path, /include_adult=false.*page=2/);
   assert.match(searchPlan("dune", 1, "adult").path, /include_adult=true/);
+});
+
+
+/* ---- year-partitioned deep paging ---- */
+ok("bucket years: next year down to 1950 + pre-1950, kinds interleaved", () => {
+  const years = bucketYears(new Date("2026-06-15T00:00:00Z"));
+  assert.equal(years[0], 2027);
+  assert.equal(years[years.length - 2], 1950);
+  assert.equal(years[years.length - 1], null);
+  assert.equal(years.length, 2027 - 1950 + 2);
+  const movie = bucketSpecs(parseBrowseParams(sp("type=movie")), new Date("2026-06-15T00:00:00Z"));
+  assert.equal(movie.length, years.length);
+  assert.ok(movie.every((b) => b.kind === "movie"));
+  const all = bucketSpecs(parseBrowseParams(sp("type=all")), new Date("2026-06-15T00:00:00Z"));
+  assert.equal(all.length, years.length * 2);
+  assert.deepEqual(all.slice(0, 4).map((b) => `${b.kind}:${b.year}`),
+    ["movie:2027", "tv:2027", "movie:2026", "tv:2026"]);
+  assert.equal(bucketSpecs(parseBrowseParams(sp("type=anime&format=film")))[0].kind, "movie");
+});
+
+ok("bucket request: year filter per kind, pre-1950 date cap, genre kept", () => {
+  const params = parseBrowseParams(sp("type=movie&genre=Action&sort=rating"));
+  const req = bucketRequest(params, "adult", { kind: "movie", year: 1999 }, 7);
+  assert.match(req.path, /primary_release_year=1999/);
+  assert.match(req.path, /with_genres=28/);
+  assert.match(req.path, /page=7/);
+  const tv = bucketRequest(parseBrowseParams(sp("type=series")), "adult", { kind: "tv", year: 2008 }, 1);
+  assert.match(tv.path, /first_air_date_year=2008/);
+  const oldMovie = bucketRequest(params, "adult", { kind: "movie", year: null }, 1);
+  assert.match(oldMovie.path, /primary_release_date\.lte=1949-12-31/);
+  assert.doesNotMatch(oldMovie.path, /primary_release_year/);
+  const oldTv = bucketRequest(parseBrowseParams(sp("type=series")), "adult", { kind: "tv", year: null }, 1);
+  assert.match(oldTv.path, /first_air_date\.lte=1949-12-31/);
+  // Unmappable genre / adult-for-teen buckets drop out.
+  assert.equal(bucketRequest(parseBrowseParams(sp("type=series&genre=Horror")), "adult", { kind: "tv", year: 2020 }, 1), null);
+  assert.equal(bucketRequest(parseBrowseParams(sp("type=adult")), "teen", { kind: "movie", year: 2020 }, 1), null);
+  // Kids guardrails survive into buckets.
+  const kids = bucketRequest(parseBrowseParams(sp("type=kids")), "adult", { kind: "tv", year: 2024 }, 1);
+  assert.match(kids.path, /with_genres=10762\|10751/);
+  assert.match(kids.path, /first_air_date_year=2024/);
+});
+
+ok("bucket totals + global page mapping incl. boundaries/empty buckets", () => {
+  const buckets = [
+    { kind: "movie", year: 2026, pages: 3, total: 55 },
+    { kind: "movie", year: 2025, pages: 0, total: 0 },
+    { kind: "movie", year: 2024, pages: 500, total: 10001 },
+    { kind: "movie", year: null, pages: 2, total: 21 },
+  ];
+  assert.deepEqual(bucketTotals(buckets), { totalPages: 505, totalResults: 10077 });
+  const at = (g) => locateBucketPage(buckets, g);
+  assert.deepEqual([at(1).bucket.year, at(1).pageInBucket, at(1).bucketStartPage], [2026, 1, 1]);
+  assert.deepEqual([at(3).bucket.year, at(3).pageInBucket], [2026, 3]); // last of bucket
+  assert.deepEqual([at(4).bucket.year, at(4).pageInBucket, at(4).bucketStartPage], [2024, 1, 4]); // empty 2025 skipped
+  assert.deepEqual([at(503).bucket.year, at(503).pageInBucket], [2024, 500]); // TMDB cap edge
+  assert.deepEqual([at(504).bucket.year, at(504).pageInBucket, at(504).bucketStartPage], [null, 1, 504]);
+  assert.deepEqual([at(505).bucket.year, at(505).pageInBucket], [null, 2]);
+  assert.equal(at(506), null); // past the end
+  assert.equal(at(0), null);
+  assert.equal(hasBucketAfter(buckets, 0), true);
+  assert.equal(hasBucketAfter(buckets, 2), true);
+  assert.equal(hasBucketAfter(buckets, 3), false);
+  // Pages reported above the TMDB cap are clamped in totals + mapping.
+  const over = [{ kind: "tv", year: 2020, pages: 900, total: 18000 }];
+  assert.equal(bucketTotals(over).totalPages, 500);
+  assert.equal(locateBucketPage(over, 500).pageInBucket, 500);
+  assert.equal(locateBucketPage(over, 501), null);
 });
 
 /* ---- seed paging ---- */

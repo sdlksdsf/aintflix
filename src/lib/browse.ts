@@ -10,7 +10,9 @@
 //   GET /api/search?q=&page=N
 //   -> { titles, page, nextPage, totalPages, totalResults, source }
 // Invalid type/sort/format/year -> BrowseParamError (route maps to 400).
-// Page is clamped to 1..500 (TMDB never serves beyond page 500).
+// Browse page is a GLOBAL page across year buckets (see below), clamped
+// 1..25000. Search stays clamped 1..500 (TMDB never serves beyond 500
+// for a single query).
 import type { AgeMode, Preferences, Title } from "./types";
 
 export type BrowseType = "movie" | "series" | "anime" | "kids" | "adult" | "all";
@@ -23,7 +25,7 @@ export interface BrowseParams {
   /** Canonical genre name, or null for All / no genre filter. */
   genre: string | null;
   sort: BrowseSort;
-  page: number; // 1..500
+  page: number; // global page 1..25000 (search: 1..500)
   year: number | null;
   query: string; // "" = discover browse; non-empty = TMDB search endpoints
   format: AnimeFormat;
@@ -33,7 +35,7 @@ export interface BrowseResult {
   titles: Title[];
   page: number;
   nextPage: number | null;
-  totalPages: number; // capped at 500
+  totalPages: number; // summed bucket pages (search: capped at 500)
   totalResults: number;
   source: "tmdb" | "seed";
 }
@@ -42,7 +44,10 @@ export class BrowseParamError extends Error {}
 
 export const BROWSE_TYPES: BrowseType[] = ["movie", "series", "anime", "kids", "adult", "all"];
 export const BROWSE_SORTS: BrowseSort[] = ["popularity", "rating", "year", "az"];
-export const MAX_PAGE = 500;
+/** Global browse page sanity cap (year buckets summed). */
+export const MAX_PAGE = 25000;
+/** TMDB per-query page cap. */
+export const TMDB_MAX_PAGE = 500;
 export const SEED_PAGE_SIZE = 40;
 
 export function clampPage(raw: string | number | null | undefined): number {
@@ -129,7 +134,10 @@ export function parseBrowseParams(sp: URLSearchParams): BrowseParams {
 }
 
 export function parseSearchParams(sp: URLSearchParams): { q: string; page: number } {
-  return { q: (sp.get("q") ?? "").trim().slice(0, 100), page: clampPage(sp.get("page")) };
+  return {
+    q: (sp.get("q") ?? "").trim().slice(0, 100),
+    page: Math.min(TMDB_MAX_PAGE, clampPage(sp.get("page"))),
+  };
 }
 
 /* ---------------- Age rules (mirror catalog.ageFilter) ---------------- */
@@ -188,7 +196,11 @@ const qs = (parts: [string, string | number | undefined][]): string =>
  *  result is a legitimate empty page (totalResults 0), not an error. */
 function discoverPath(
   kind: TmdbKind, params: BrowseParams, mode: AgeMode, page: number,
+  bucketYear?: number | null,
 ): string | null {
+  // bucketYear undefined = use params.year; number = that year bucket;
+  // null = pre-1950 bucket (date lte 1949-12-31).
+  const year = bucketYear === undefined ? params.year : bucketYear;
   const kids = kidsConstrained(params, mode);
   const anime = params.type === "anime";
   const genreId = params.genre ? genreIdFor(params.genre, kind) : undefined;
@@ -231,8 +243,10 @@ function discoverPath(
     // Adult section = US certification R and above (incl. NC-17).
     ["certification_country", adultSection ? "US" : undefined],
     ["certification.gte", adultSection ? "R" : undefined],
-    ["primary_release_year", kind === "movie" && params.year ? params.year : undefined],
-    ["first_air_date_year", kind === "tv" && params.year ? params.year : undefined],
+    ["primary_release_year", kind === "movie" && year ? year : undefined],
+    ["first_air_date_year", kind === "tv" && year ? year : undefined],
+    ["primary_release_date.lte", kind === "movie" && bucketYear === null ? "1949-12-31" : undefined],
+    ["first_air_date.lte", kind === "tv" && bucketYear === null ? "1949-12-31" : undefined],
     // Vote floors keep rating/year sorts from surfacing junk/unreleased rows.
     ["vote_count.gte", params.sort === "rating" ? 50 : params.sort === "year" ? 10 : undefined],
     ["include_adult", !kids && mode === "adult" ? "true" : "false"],
@@ -255,8 +269,8 @@ function searchPath(
 }
 
 /**
- * Request plan for one browse page. kids/all merge movie+TV (totals summed,
- * totalPages = max capped at 500). Empty plan = legitimately empty result:
+ * Single-query request plan (explicit year/query, deep-paging fallback).
+ * kids/all merge movie+TV. Empty plan = legitimately empty result:
  * adult section for a non-adult viewer, or a genre TMDB doesn't have for
  * the requested kind (e.g. series + Horror). For type=all + a TV-unmappable
  * genre (Romance/Horror/...) only the movie half is planned.
@@ -285,6 +299,98 @@ export function searchPlan(q: string, page: number, mode: AgeMode): BrowseReques
     type: "all", genre: null, sort: "popularity", page, year: null, query: q, format: "tv",
   };
   return { path: searchPath("multi", params, mode, page), kind: "multi" };
+}
+
+
+/* ---------------- Year-partitioned deep paging ----------------
+ * TMDB discover caps a single query at page 500 / ~10k results, so one
+ * query can never page the whole catalog. Partitioning by release /
+ * first-air year (currentYear+1 down to 1950, plus a pre-1950 bucket)
+ * makes each bucket its own query: totalResults/totalPages are the sums
+ * of TMDB's own per-bucket totals (never invented; a year with >10k
+ * titles still undercounts at TMDB's cap), and a global page maps to
+ * (bucket, page-in-bucket). Global order is year-descending, then the
+ * chosen sort within each year bucket (A-Z included). kids/all
+ * interleave movie+TV buckets per year (movie bucket, then TV bucket).
+ * Explicit year= and query= browse keep single-query behavior.
+ */
+
+export interface BucketSpec {
+  kind: TmdbKind;
+  /** Release/first-air year, or null for the pre-1950 bucket. */
+  year: number | null;
+}
+
+export interface YearBucket extends BucketSpec {
+  /** TMDB total_pages for this bucket, capped at TMDB_MAX_PAGE. */
+  pages: number;
+  /** TMDB total_results for this bucket (pre-quality-gate). */
+  total: number;
+}
+
+export const FIRST_BUCKET_YEAR = 1950;
+
+export function bucketYears(now: Date = new Date()): (number | null)[] {
+  const years: (number | null)[] = [];
+  for (let y = now.getFullYear() + 1; y >= FIRST_BUCKET_YEAR; y--) years.push(y);
+  years.push(null); // pre-1950
+  return years;
+}
+
+/** Ordered bucket specs for a browse (year desc; kinds interleaved). */
+export function bucketSpecs(params: BrowseParams, now: Date = new Date()): BucketSpec[] {
+  const kinds = kindsFor(params);
+  const specs: BucketSpec[] = [];
+  for (const year of bucketYears(now)) {
+    for (const kind of kinds) specs.push({ kind, year });
+  }
+  return specs;
+}
+
+/** Discover request for one bucket page, or null when unmappable. */
+export function bucketRequest(
+  params: BrowseParams, mode: AgeMode, spec: BucketSpec, pageInBucket: number,
+): BrowseRequest | null {
+  if (params.type === "adult" && mode !== "adult") return null;
+  const path = discoverPath(spec.kind, params, mode, pageInBucket, spec.year);
+  return path ? { path, kind: spec.kind } : null;
+}
+
+export function bucketTotals(buckets: YearBucket[]): { totalPages: number; totalResults: number } {
+  return {
+    totalPages: buckets.reduce((sum, b) => sum + Math.max(0, Math.min(TMDB_MAX_PAGE, b.pages)), 0),
+    totalResults: buckets.reduce((sum, b) => sum + Math.max(0, b.total), 0),
+  };
+}
+
+export interface BucketLocation {
+  index: number;
+  bucket: YearBucket;
+  pageInBucket: number;
+  /** Global page of this bucket's first page. */
+  bucketStartPage: number;
+}
+
+/** Map a 1-based global page to its bucket + page-in-bucket.
+ *  Empty buckets (pages=0) are skipped; null when past the end. */
+export function locateBucketPage(buckets: YearBucket[], globalPage: number): BucketLocation | null {
+  if (!Number.isFinite(globalPage) || globalPage < 1) return null;
+  let start = 1;
+  for (let index = 0; index < buckets.length; index++) {
+    const bucket = buckets[index];
+    const pages = Math.max(0, Math.min(TMDB_MAX_PAGE, bucket.pages));
+    if (pages === 0) continue;
+    if (globalPage < start + pages) {
+      return { index, bucket, pageInBucket: globalPage - start + 1, bucketStartPage: start };
+    }
+    start += pages;
+  }
+  return null;
+}
+
+/** True when another non-empty bucket follows `index`. */
+export function hasBucketAfter(buckets: YearBucket[], index: number): boolean {
+  return buckets.slice(index + 1).some((b) => b.pages > 0);
 }
 
 /* ---------------- Ordering ---------------- */
