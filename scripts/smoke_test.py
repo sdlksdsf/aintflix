@@ -85,7 +85,7 @@ def main():
         status, _, text = anon.req(page)
         check(f"page {page} 200", status == 200, f"status={status}")
     status, _, health = anon.json("/api/health")
-    check("health", status == 200 and health.get("ok") is True, json.dumps(health))
+    check("health", status == 200 and health.get("ok") is True and "country" in health, json.dumps(health))
     status, _, _ = anon.json("/api/catalog")
     check("catalog requires auth", status == 401, f"status={status}")
     status, _, cap = anon.json("/api/captcha")

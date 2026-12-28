@@ -23,7 +23,8 @@ import {
   timingSafeEqualStr,
 } from "@/lib/geo";
 
-const BLOCKED_HTML = `<!doctype html>
+function blockedHtml(country: string | null): string {
+  return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -40,6 +41,7 @@ const BLOCKED_HTML = `<!doctype html>
   nav{margin-top:26px;display:flex;gap:18px;justify-content:center;flex-wrap:wrap}
   nav a{color:#cfcfd6;font-size:13px;text-decoration:none;border-bottom:1px solid rgba(255,255,255,.25);padding-bottom:2px}
   nav a:hover{color:#fff}
+  .region{margin-top:22px;font-size:12px;color:#6b6b78;letter-spacing:.08em;text-transform:uppercase}
 </style>
 </head>
 <body>
@@ -53,16 +55,18 @@ const BLOCKED_HTML = `<!doctype html>
     <a href="/terms">Terms of Service</a>
     <a href="/privacy">Privacy Policy</a>
   </nav>
+  <p class="region">Detected region: ${country ?? "unknown"}</p>
 </main>
 </body>
 </html>`;
+}
 
-function blockedResponse(req: NextRequest): NextResponse {
+function blockedResponse(req: NextRequest, country: string | null): NextResponse {
   const headers = { "Cache-Control": "no-store" };
   if (req.nextUrl.pathname.startsWith("/api/")) {
-    return NextResponse.json({ error: "region_blocked" }, { status: 403, headers });
+    return NextResponse.json({ error: "region_blocked", country }, { status: 403, headers });
   }
-  return new NextResponse(BLOCKED_HTML, {
+  return new NextResponse(blockedHtml(country), {
     status: 403,
     headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
   });
@@ -102,7 +106,7 @@ export async function middleware(req: NextRequest) {
     expectedCookieHash,
   });
 
-  return decision === "block" ? blockedResponse(req) : NextResponse.next();
+  return decision === "block" ? blockedResponse(req, country) : NextResponse.next();
 }
 
 export const config = {

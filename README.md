@@ -105,6 +105,7 @@ Visitors whose IP country (Vercel's `x-vercel-ip-country` header, read in `src/m
 - **Owner bypass (set this first!):** generate `GEO_BYPASS_SECRET` (`openssl rand -base64 32`), set it in Vercel, redeploy, then open `https://your-site.example/?geo_bypass=<secret>` once per device/browser. You’re redirected to the clean URL with an httpOnly cookie holding only the SHA-256 hash of the secret (180 days). Without the secret set, no bypass is possible — if you deploy geo-blocking from inside a blocked country without it, you lock yourself out.
 - **Rotation:** change `GEO_BYPASS_SECRET` and redeploy; all existing bypass cookies stop working, open the new link to re-authorize your devices. Never share or commit the secret or bypass link.
 - **Limitation:** this is IP-country gating, like Netflix region locks — a VPN in a blocked country can still get in.
+- **Debug:** the 403 page shows “Detected region: XX”, and allowed/bypass visitors can check their detected country via `"country"` in `GET /api/health`.
 
 ## 🎞️ TMDB setup
 
