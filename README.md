@@ -68,6 +68,8 @@ The demo account is shared and may be reset — create your own account for pers
 | `RESEND_API_KEY` | Optional (enables email verification) | Resend API key. Unset = signups auto-verify, health shows `"email":"not-configured"` |
 | `EMAIL_FROM` | With Resend | Sender on your verified domain, e.g. `AintFlix <hello@yourdomain.com>` |
 | `NEXT_PUBLIC_SITE_URL` | Optional | Public URL for verification links (falls back to request origin) |
+| `BLOCKED_COUNTRIES` | Optional | Geo-block list, comma ISO codes (e.g. `IN,PK,BD`). Unset = default `IN,PK,BD`; empty = block nobody |
+| `GEO_BYPASS_SECRET` | With geo-blocking | Owner bypass secret — see Geo-blocking below. **Set before deploying if you are in a blocked country** |
 
 Copy `.env.example` to `.env.local` for local development. Never commit real secrets.
 
@@ -94,6 +96,15 @@ New accounts must verify their email before entering **once an email provider is
 5. Verify `GET /api/health` shows `"email":"resend"`, then sign up with a fresh email and confirm the verification email arrives.
 
 > ⚠️ The default sender `onboarding@resend.dev` only delivers to the Resend account owner's own inbox. Real users require `EMAIL_FROM` on a domain you verified. Verification links expire in 24 hours, are single-use, and only a SHA-256 hash of the token is stored. Existing accounts are grandfathered as verified.
+
+## 🌍 Geo-blocking (region gate)
+
+Visitors whose IP country (Vercel's `x-vercel-ip-country` header, read in `src/middleware.ts`) is in `BLOCKED_COUNTRIES` get a branded 403 “isn’t available in your region yet” page; `/api/*` returns `403 {"error":"region_blocked"}` (including `/api/health`). Static assets and the favicon still load. Locally the header is absent, so dev/smoke are unaffected. `GET /api/health` reports the active list as `"geo":"IN,PK,BD"` (or `"none"`).
+
+- **Configure:** set `BLOCKED_COUNTRIES` in Vercel env vars (comma ISO codes, case-insensitive). Unset = `IN,PK,BD`; set it **empty** to block nobody (kill switch). Redeploy after changing.
+- **Owner bypass (set this first!):** generate `GEO_BYPASS_SECRET` (`openssl rand -base64 32`), set it in Vercel, redeploy, then open `https://your-site.example/?geo_bypass=<secret>` once per device/browser. You’re redirected to the clean URL with an httpOnly cookie holding only the SHA-256 hash of the secret (180 days). Without the secret set, no bypass is possible — if you deploy geo-blocking from inside a blocked country without it, you lock yourself out.
+- **Rotation:** change `GEO_BYPASS_SECRET` and redeploy; all existing bypass cookies stop working, open the new link to re-authorize your devices. Never share or commit the secret or bypass link.
+- **Limitation:** this is IP-country gating, like Netflix region locks — a VPN in a blocked country can still get in.
 
 ## 🎞️ TMDB setup
 
