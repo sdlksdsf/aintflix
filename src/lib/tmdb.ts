@@ -88,7 +88,7 @@ export function mapItem(item: TmdbItem, kind: "movie" | "tv"): Title {
     dub: isAnime ? true : undefined,
     simulcast: isAnime ? simulcast : undefined,
     posterUrl: item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : undefined,
-    backdropUrl: item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : undefined,
+    backdropUrl: item.backdrop_path ? `https://image.tmdb.org/t/p/w780${item.backdrop_path}` : undefined,
     source: "tmdb",
   };
 }
@@ -96,7 +96,10 @@ export function mapItem(item: TmdbItem, kind: "movie" | "tv"): Title {
 async function tmdbFetch<T>(path: string): Promise<T> {
   const token = process.env.TMDB_ACCESS_TOKEN;
   const key = process.env.TMDB_API_KEY;
-  const url = `https://api.themoviedb.org/3${path}${key && !token ? `${path.includes("?") ? "&" : "?"}api_key=${key}` : ""}`;
+  // English titles/artwork everywhere: without language=en-US TMDB can
+  // return non-English posters/backdrops, which read as "wrong banner".
+  const withLang = path.includes("language=") ? path : `${path}${path.includes("?") ? "&" : "?"}language=en-US`;
+  const url = `https://api.themoviedb.org/3${withLang}${key && !token ? `&api_key=${key}` : ""}`;
   const res = await fetch(url, {
     headers: token ? { Authorization: `Bearer ${token}`, accept: "application/json" } : { accept: "application/json" },
     next: { revalidate: 3600 },
@@ -111,30 +114,29 @@ const pages = (base: string, from: number, to: number): string[] =>
   Array.from({ length: to - from + 1 }, (_, i) => `${base}${base.includes("?") ? "&" : "?"}page=${from + i}`);
 
 /**
- * Fetch plan (~79 list pages, 20 titles each, deduped): movies ~33p,
- * TV ~29p, anime ~17p -> typically 500+ movies, 350+ series, 200+ anime
- * = 1000+ titles. Cached 1h (Next revalidate + in-memory), batched.
+ * Fetch plan (~105 list pages, 20 titles each, deduped) -> 1000+ titles
+ * after the poster+backdrop quality gate. Cached 1h, batched.
  */
 function catalogPlan(): { path: string; kind: "movie" | "tv" }[] {
   const plan: { path: string; kind: "movie" | "tv" }[] = [];
   const add = (paths: string[], kind: "movie" | "tv") => paths.forEach((path) => plan.push({ path, kind }));
   add(["/trending/movie/week"], "movie");
-  add(pages("/movie/popular", 1, 11), "movie");
-  add(pages("/movie/top_rated", 1, 8), "movie");
+  add(pages("/movie/popular", 1, 14), "movie");
+  add(pages("/movie/top_rated", 1, 10), "movie");
   add(pages("/movie/now_playing", 1, 2), "movie");
   add(["/movie/upcoming?page=1"], "movie");
   for (const g of [28, 35, 18, 27, 10749, 878, 10751, 16]) {
     add(pages(`/discover/movie?with_genres=${g}&sort_by=popularity.desc&vote_count.gte=50`, 1, 2), "movie");
   }
   add(["/trending/tv/week"], "tv");
-  add(pages("/tv/popular", 1, 11), "tv");
-  add(pages("/tv/top_rated", 1, 8), "tv");
+  add(pages("/tv/popular", 1, 14), "tv");
+  add(pages("/tv/top_rated", 1, 10), "tv");
   add(["/tv/airing_today?page=1", "/tv/on_the_air?page=1"], "tv");
   for (const g of [18, 35, 10765, 80, 10762, 10751]) {
     add(pages(`/discover/tv?with_genres=${g}&sort_by=popularity.desc&vote_count.gte=30`, 1, 2), "tv");
   }
-  add(pages("/discover/tv?with_genres=16&with_original_language=ja&sort_by=popularity.desc", 1, 10), "tv");
-  add(pages("/discover/movie?with_genres=16&with_original_language=ja&sort_by=popularity.desc", 1, 4), "movie");
+  add(pages("/discover/tv?with_genres=16&with_original_language=ja&sort_by=popularity.desc", 1, 13), "tv");
+  add(pages("/discover/movie?with_genres=16&with_original_language=ja&sort_by=popularity.desc", 1, 6), "movie");
   add(pages("/discover/tv?with_genres=16&with_original_language=ja&sort_by=vote_average.desc&vote_count.gte=200", 1, 3), "tv");
   return plan;
 }
@@ -160,7 +162,9 @@ export async function getCatalog(): Promise<Title[]> {
       settled.forEach((result, j) => {
         if (result.status !== "fulfilled") return;
         for (const item of result.value.results ?? []) {
-          if (!item.poster_path) continue;
+          // Quality gate: official poster AND backdrop required, so no
+          // surface ever stretches/crops the wrong art into a banner.
+          if (!item.poster_path || !item.backdrop_path) continue;
           const t = mapItem(item, batch[j].kind);
           if (!seen.has(t.id)) {
             seen.add(t.id);
@@ -169,8 +173,13 @@ export async function getCatalog(): Promise<Title[]> {
         }
       });
     }
-    for (const t of SEED_CATALOG.filter((s) => s.kids)) {
-      if (!seen.has(t.id)) titles.push(t);
+    // No invented seed titles in TMDB mode when real kids titles are
+    // plentiful (they look fake next to real key art). Supplement only
+    // if TMDB kids coverage is thin, so Kids Mode is never empty.
+    if (titles.filter((t) => t.kids).length < 30) {
+      for (const t of SEED_CATALOG.filter((s) => s.kids)) {
+        if (!seen.has(t.id)) titles.push(t);
+      }
     }
     if (titles.length < 20) throw new Error("TMDB returned too few titles");
     titles.sort((a, b) => b.popularity - a.popularity);
@@ -202,7 +211,7 @@ export async function searchTmdb(query: string): Promise<Title[]> {
   for (const result of settled) {
     if (result.status !== "fulfilled") continue;
     for (const item of result.value.results ?? []) {
-      if (!item.poster_path || (item.media_type !== "movie" && item.media_type !== "tv")) continue;
+      if (!item.poster_path || !item.backdrop_path || (item.media_type !== "movie" && item.media_type !== "tv")) continue;
       const t = mapItem(item, item.media_type);
       if (!seen.has(t.id)) {
         seen.add(t.id);
@@ -235,6 +244,10 @@ export interface TitleDetail {
   adult: boolean;
   kids: boolean;
   synopsis?: string;
+  /** Official English title-treatment logo (TMDB images), if any. */
+  logoUrl?: string;
+  posterUrl?: string;
+  backdropUrl?: string;
 }
 
 export interface TmdbDetailPayload extends TmdbItem {
@@ -249,6 +262,9 @@ export interface TmdbDetailPayload extends TmdbItem {
   release_dates?: {
     results?: { iso_3166_1: string; release_dates?: { certification?: string }[] }[];
   };
+  images?: {
+    logos?: { file_path?: string; iso_639_1?: string | null; vote_average?: number; width?: number }[];
+  };
 }
 
 export interface TmdbSeasonPayload {
@@ -262,6 +278,16 @@ export interface TmdbSeasonPayload {
     air_date?: string | null;
     vote_average?: number;
   }[];
+}
+
+function pickLogo(details: TmdbDetailPayload): string | undefined {
+  const logos = (details.images?.logos ?? []).filter((l) => l.file_path);
+  const en = logos.filter((l) => l.iso_639_1 === "en");
+  const pool = en.length ? en : logos.filter((l) => !l.iso_639_1);
+  const best = [...pool].sort(
+    (a, b) => (b.vote_average ?? 0) - (a.vote_average ?? 0) || (b.width ?? 0) - (a.width ?? 0),
+  )[0];
+  return best?.file_path ? `https://image.tmdb.org/t/p/w500${best.file_path}` : undefined;
 }
 
 /** Pure mapper (exported for offline mock-payload verification). */
@@ -319,6 +345,9 @@ export function mapDetailPayload(
     adult: base.adult || certification === "R" || certification === "NC-17" || certification === "TV-MA",
     kids: base.kids,
     synopsis: details.overview?.trim() || undefined,
+    logoUrl: pickLogo(details),
+    posterUrl: base.posterUrl,
+    backdropUrl: base.backdropUrl,
   };
 }
 
@@ -335,9 +364,9 @@ export async function getTitleDetail(
   cache.__aintflixDetail ??= new Map();
   const hit = cache.__aintflixDetail.get(cacheKey);
   if (hit && Date.now() - hit.at < 60 * 60_000) return hit.detail;
-  const append = kind === "tv" ? "credits,videos,content_ratings" : "credits,videos,release_dates";
+  const append = kind === "tv" ? "credits,videos,content_ratings,images" : "credits,videos,release_dates,images";
   const [details, seasonPayload] = await Promise.all([
-    tmdbFetch<TmdbDetailPayload>(`/${kind}/${tmdbId}?append_to_response=${append}`),
+    tmdbFetch<TmdbDetailPayload>(`/${kind}/${tmdbId}?append_to_response=${append}&include_image_language=en,null`),
     kind === "tv"
       ? tmdbFetch<TmdbSeasonPayload>(`/tv/${tmdbId}/season/${season}`).catch(() => null)
       : Promise.resolve(null),

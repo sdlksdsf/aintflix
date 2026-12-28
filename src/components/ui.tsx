@@ -21,11 +21,52 @@ export const fmtTime = (s: number) => {
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
 };
 
-export function Art({ title, wide = true }: { title: Title; wide?: boolean }) {
-  const url = wide ? title.backdropUrl ?? title.posterUrl : title.posterUrl ?? title.backdropUrl;
-  if (url) {
-    // eslint-disable-next-line @next/next/no-img-element
-    return <img src={url} alt={title.name} loading="lazy" />;
+/** Swap the TMDB size segment (…/t/p/w780/…) for a sharper/lighter variant. */
+const tmdbSize = (url: string, size: string) => url.replace(/\/t\/p\/w\d+\//, `/t/p/${size}/`);
+const srcSetFor = (url: string, sizes: string[]) =>
+  url.includes("image.tmdb.org") ? sizes.map((z) => `${tmdbSize(url, z)} ${z.slice(1)}w`).join(", ") : undefined;
+
+/**
+ * Official key art per surface — never the wrong art stretched:
+ * wide (16:9) = TMDB backdrop, portrait (2:3) = official poster.
+ * If the matching art is missing, the other art is shown whole
+ * (object-fit:contain) over a blurred fill of itself — no cropped faces.
+ * size="hero" upgrades backdrop to w1280; cards use w780/w500 + srcSet.
+ */
+export function Art({
+  title,
+  wide = true,
+  size = "card",
+}: {
+  title: Title;
+  wide?: boolean;
+  size?: "card" | "hero";
+}) {
+  const primary = wide ? title.backdropUrl : title.posterUrl;
+  const secondary = wide ? title.posterUrl : title.backdropUrl;
+  if (primary) {
+    const src = size === "hero" && wide ? tmdbSize(primary, "w1280") : primary;
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={src}
+        srcSet={srcSetFor(primary, wide ? ["w780", "w1280"] : ["w342", "w500", "w780"])}
+        sizes={size === "hero" ? "100vw" : wide ? "(max-width: 700px) 70vw, 320px" : "(max-width: 700px) 45vw, 220px"}
+        alt={title.name}
+        loading={size === "hero" ? "eager" : "lazy"}
+        decoding="async"
+      />
+    );
+  }
+  if (secondary) {
+    return (
+      <span className="art-fill" role="img" aria-label={title.name}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img className="art-fill-bg" src={secondary} alt="" aria-hidden loading="lazy" decoding="async" />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img className="art-fill-fg" src={secondary} alt="" aria-hidden loading="lazy" decoding="async" />
+      </span>
+    );
   }
   const [h1, h2] = title.hues;
   return (
@@ -57,7 +98,7 @@ export interface CardHandlers {
   onRemoveHistory?: (t: Title) => void;
 }
 
-export function Card({ title, h }: { title: Title; h: CardHandlers }) {
+export function Card({ title, h, portrait = false }: { title: Title; h: CardHandlers; portrait?: boolean }) {
   const m = h.matchFor?.(title);
   const progress = h.progressFor?.(title);
   const inList = h.inList(title);
@@ -73,7 +114,7 @@ export function Card({ title, h }: { title: Title; h: CardHandlers }) {
       }}
     >
       <div className="card-art">
-        <Art title={title} />
+        <Art title={title} wide={!portrait} />
         <div className="card-badges">
           {title.simulcast && <span className="pill accent">Simulcast</span>}
           {title.type === "anime" && title.sub && <span className="pill">Sub{title.dub ? " · Dub" : ""}</span>}
@@ -157,7 +198,7 @@ export function Row({
                   <span className="top10-num" aria-hidden>
                     {i + 1}
                   </span>
-                  <Card title={t} h={h} />
+                  <Card title={t} h={h} portrait />
                 </div>
               ))
             : titles.map((t) => <Card key={t.id} title={t} h={h} />)}

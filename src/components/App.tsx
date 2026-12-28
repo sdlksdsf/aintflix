@@ -427,6 +427,9 @@ function Detail({
     seasonsList: { season: number; name: string; episodeCount: number }[];
     episodes: typeof generatedEpisodes;
     synopsis?: string;
+    logoUrl?: string;
+    posterUrl?: string;
+    backdropUrl?: string;
   } | null>(null);
   const [detailLoading, setDetailLoading] = useState(title.source === "tmdb");
   useEffect(() => {
@@ -450,6 +453,8 @@ function Detail({
     episodes: detailData?.totalEpisodes ?? title.episodes,
     trailerKey: detailData?.trailerKey ?? title.trailerKey,
     synopsis: detailData?.synopsis ?? title.synopsis,
+    posterUrl: detailData?.posterUrl ?? title.posterUrl,
+    backdropUrl: detailData?.backdropUrl ?? title.backdropUrl,
   };
   const episodes = detailData ? detailData.episodes : generatedEpisodes.filter((e) => e.season === season);
   const seasonsList =
@@ -482,14 +487,20 @@ function Detail({
           ✕
         </button>
         <div className="modal-hero">
-          <Art title={title} />
+          <Art title={enriched} size="hero" />
           <div className="shade" />
           <div className="modal-hero-body">
             <span className="preview-badge">
               AintFlix {title.type === "anime" ? "Anime" : title.type === "series" ? "Series" : "Film"}
               {title.simulcast ? " · Simulcast" : ""}
             </span>
-            <h2>{title.name}</h2>
+            {detailData?.logoUrl ? (
+              // Official English title-treatment logo from TMDB
+              // eslint-disable-next-line @next/next/no-img-element
+              <img className="modal-logo" src={detailData.logoUrl} alt={title.name} />
+            ) : (
+              <h2>{title.name}</h2>
+            )}
             <div style={{ display: "flex", gap: 11, flexWrap: "wrap" }}>
               <button className="btn btn-play" onClick={() => onPlay(title, historyEntry?.episodeLabel)}>
                 ▶ {historyEntry && !historyEntry.completed ? `Resume ${fmtTime(historyEntry.positionSec)}` : "Play preview"}
@@ -1700,7 +1711,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
           {hero ? (
             <section className="hero" aria-label={`Featured: ${hero.name}`}>
               <div className="hero-art" key={hero.id}>
-                <Art title={hero} />
+                <Art title={hero} size="hero" />
               </div>
               <div className="hero-shade" />
               <div className="hero-body" key={`body-${hero.id}`}>
