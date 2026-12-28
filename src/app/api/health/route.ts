@@ -1,0 +1,15 @@
+import { NextResponse } from "next/server";
+import { dbMode } from "@/lib/store";
+import { catalogMode } from "@/lib/tmdb";
+import { turnstileConfigured } from "@/lib/auth";
+export const dynamic = "force-dynamic";
+export async function GET() {
+  return NextResponse.json({
+    ok: true,
+    service: "aintflix",
+    database: dbMode(),
+    catalog: catalogMode(),
+    captcha: turnstileConfigured() ? "turnstile" : "builtin",
+    time: new Date().toISOString(),
+  });
+}

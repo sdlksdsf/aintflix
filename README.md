@@ -1,0 +1,129 @@
+# 🎬 AintFlix
+
+**A premium, Netflix-style streaming experience — honest playback, age-aware catalogs, explainable recommendations.**
+
+![Next.js](https://img.shields.io/badge/Next.js-App_Router-black?style=flat-square&logo=next.js)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?style=flat-square&logo=typescript)
+![Postgres](https://img.shields.io/badge/Postgres-Neon%20%2F%20Supabase-336791?style=flat-square&logo=postgresql)
+![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)
+![PWA](https://img.shields.io/badge/PWA-Installable-purple?style=flat-square)
+
+AintFlix is a cinematic catalog app for movies, series, and anime: Top 10 rows, an anime hub with sub/dub browsing, My List and custom lists, watch history, and settings that actually change the experience. It feels like a streaming service — without pretending to own films it doesn't.
+
+> **Honest playback:** AintFlix does **not** host or provide pirated movies. Playback is official trailers and legally free, open-license preview streams, or a licensed source the operator connects under its own licence. A catalog listing means "discover, save, rate, preview" — not "stream the full film free."
+
+## ✨ Features
+
+- **Auth done properly** — signup/login/logout, bcrypt-hashed passwords (never plaintext), httpOnly session cookies, captcha (Cloudflare Turnstile or built-in fallback), and **lockout after 5 failed logins**
+- **Age modes** — self-declared date of birth at signup (not government ID verification): **<13 kids-only catalog**, **13–17 no mature content**, **18+ full catalog incl. adult/mature section**; changing age details requires the account password; optional kids PIN
+- **Explainable recommendations** — scored from your ratings, history, lists, and genres, with "Because you watched…" reasons on every row; no ad profile
+- **Top 10** — ranked rows with big-number artwork treatment, per category
+- **Anime hub** — sub/dub filters, Crunchylist-style tracking lists, anime-aware rows
+- **Watch history & Continue Watching** — per-title removal, clear-all in Settings
+- **My List + custom lists** — create, rename, reorder your own collections
+- **Customization** — theme, layout density, subtitle/audio preferences, playback options
+- **Spatial audio** — Web Audio enhancement that widens trailers/previews in the browser. *Honest note: this is not certified Dolby Atmos decoding; true Atmos passthrough depends on device, browser, audio equipment, and licensed Atmos content from the source*
+- **Mobile-first + PWA** — bottom navigation, installable, responsive from phone to TV-sized screens
+- **Your data, your call** — export everything or delete your account in Settings; no sale of personal data, no advertising trackers by default
+- **Legal pages built in** — Terms, Privacy, Cookies, DMCA, About, Help (`/terms`, `/privacy`, `/cookies`, `/dmca`, `/about`, `/help`)
+
+## 📸 Screenshots
+
+<!-- TODO: replace placeholders with real captures before public launch -->
+
+| Home | Anime hub | Title detail | Mobile |
+|---|---|---|---|
+| _screenshot placeholder_ | _screenshot placeholder_ | _screenshot placeholder_ | _screenshot placeholder_ |
+
+## 🏗️ Architecture (summary)
+
+Next.js (App Router) + TypeScript, server components for catalog pages, route handlers under `src/app/api/*` for auth/catalog/history/lists/preferences. Data lives in Postgres (Neon/Supabase) when `DATABASE_URL` is set, with an in-memory store fallback for zero-config demos. Catalog comes from TMDB when keys are configured, otherwise a built-in seed catalog. Full detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Agent handoff: [docs/AGENT-HANDOFF.md](docs/AGENT-HANDOFF.md)
+
+## 🚀 Quick start
+
+```bash
+npm install
+npm run dev
+```
+
+Open http://localhost:3000 and sign in with the demo account:
+
+| Email | Password |
+|---|---|
+| `demo@aintflix.app` | `Demo1234!` |
+
+The demo account is shared and may be reset — create your own account for personal lists. No environment variables are required for a local demo (in-memory store + seed catalog + built-in captcha). Add the variables below for production.
+
+## 🔐 Environment variables
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `DATABASE_URL` | Production | Postgres connection string (Neon/Supabase). Unset = in-memory demo store |
+| `AUTH_SECRET` | Production | Long random secret for signing sessions. Generate: `openssl rand -base64 32` |
+| `TMDB_API_KEY` | **Production catalog key** | TMDB v3 API key — set this in Vercel env vars for the live catalog (real posters, backdrops, trailers). Server-side only, never exposed to the browser |
+| `TMDB_ACCESS_TOKEN` | Optional alternative | TMDB v4 Read Access Token (bearer). If both are set, the token is used |
+| `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | Optional | Cloudflare Turnstile site key (public) |
+| `TURNSTILE_SECRET_KEY` | Optional | Cloudflare Turnstile secret key (server-only, never expose) |
+| `NEXT_PUBLIC_REPO_URL` | Optional | Public GitHub repo URL shown in footer/about links |
+
+Copy `.env.example` to `.env.local` for local development. Never commit real secrets.
+
+## 🗄️ Database setup (Neon or Supabase)
+
+1. Create a free project at [neon.tech](https://neon.tech) or [supabase.com](https://supabase.com).
+2. Copy the Postgres connection string (use the pooled/serverless string on Neon; include `?sslmode=require` if offered).
+3. Set it as `DATABASE_URL` locally and in your host's environment settings.
+4. Run the schema setup provided in `db/` (see `docs/ARCHITECTURE.md` for the table list), then restart/redeploy. The app creates/uses tables for users, sessions, history, watchlist, ratings, lists, preferences, and login attempts.
+5. Verify with `GET /api/health` and by signing up a fresh account.
+
+## 🎞️ TMDB setup
+
+1. Create a free account at [themoviedb.org](https://www.themoviedb.org) → Settings → API.
+2. **Production setup:** paste your TMDB **v3 API key** into the `TMDB_API_KEY` environment variable in Vercel (Project → Settings → Environment Variables), then redeploy. The key is read server-side only and sent as the `api_key` parameter to `api.themoviedb.org`; it never reaches the browser. (Alternatively set `TMDB_ACCESS_TOKEN` to a v4 read access token.)
+3. Redeploy. The catalog now uses live TMDB metadata/artwork/trailers. If the key is missing or invalid, AintFlix automatically falls back to the built-in 72-title seed catalog — the site never breaks.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## 🤖 Turnstile (captcha) setup
+
+1. In the Cloudflare dashboard → Turnstile → Add widget; add your domain(s) (include `localhost` for dev).
+2. Set `NEXT_PUBLIC_TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY`.
+3. Redeploy. Without keys, signup/login use the built-in captcha fallback — fine for demos, Turnstile recommended in production.
+
+## ▲ Deploy on Vercel
+
+1. Push this repo to GitHub and import it in [Vercel](https://vercel.com/new) (framework preset: Next.js, defaults are fine).
+2. Add environment variables: at minimum `DATABASE_URL` and `AUTH_SECRET`; add TMDB/Turnstile keys as above; set `NEXT_PUBLIC_REPO_URL` to the repo URL.
+3. Deploy, then verify: home loads, demo login works, `/api/health` returns OK, age modes hide mature titles for a teen test account.
+4. Add your custom domain in Vercel → Settings → Domains, and add that domain to the Turnstile widget.
+
+## 🛡️ Security notes
+
+- Passwords bcrypt-hashed; sessions in httpOnly, SameSite cookies signed with `AUTH_SECRET`
+- Captcha on signup/login; lockout after 5 failed logins; login attempts logged for abuse detection
+- Age-gating enforced server-side on catalog queries, not just hidden in the UI; age changes require the password
+- Secrets are server-only env vars; only `NEXT_PUBLIC_*` values reach the browser
+- Rotate `AUTH_SECRET` and database credentials if exposed; keep dependencies updated
+
+## ⚖️ Legal note
+
+The Terms, Privacy, Cookie, and DMCA pages in this repo are **templates, not legal advice**. Have them reviewed by a qualified lawyer for your jurisdiction before any commercial launch, replace placeholder contacts (`legal@`, `privacy@`, `dmca@aintflix.example`) and `[Jurisdiction]`, and obtain your own licences for any commercial playback. AintFlix must not be used to distribute pirated content.
+
+## 🗺️ Roadmap
+
+- [ ] Licensed playback source adapters (operator-supplied)
+- [ ] Profiles per account with individual age modes and PINs
+- [ ] Email verification and password reset
+- [ ] Offline PWA caching for lists/history
+- [ ] Admin catalog curation tools
+- [ ] Native TV / mobile wrappers
+
+## 🤝 Contributing
+
+Issues and pull requests are welcome. Please: keep playback legal (no pirate sources, keys, or scrapers), preserve server-side age-gating in any catalog change, add tests or a manual verification note for auth changes, and never commit secrets or real user data.
+
+## 📄 License
+
+MIT — see `LICENSE`. Catalog metadata/artwork via TMDB when configured:
+
+> This product uses the TMDB API but is not endorsed or certified by TMDB.
