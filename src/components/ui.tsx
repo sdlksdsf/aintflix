@@ -1,5 +1,5 @@
 "use client";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import type { Title } from "@/lib/types";
 
 export const typeLabel = (t: Title) => (t.type === "movie" ? "Movie" : t.type === "series" ? "Series" : "Anime");
@@ -7,8 +7,12 @@ export const durationLabel = (t: Title) =>
   t.type === "movie"
     ? t.runtimeMin
       ? `${Math.floor(t.runtimeMin / 60)}h ${t.runtimeMin % 60}m`
-      : ""
-    : `${t.seasons ?? 1} Season${(t.seasons ?? 1) > 1 ? "s" : ""}`;
+      : "Movie"
+    : t.seasons
+      ? `${t.seasons} Season${t.seasons > 1 ? "s" : ""}${t.episodes ? ` · ${t.episodes} Episodes` : ""}`
+      : t.type === "anime"
+        ? "Anime series"
+        : "Series";
 export const fmtTime = (s: number) => {
   if (!isFinite(s) || s < 0) s = 0;
   const h = Math.floor(s / 3600);
@@ -163,5 +167,35 @@ export function Row({
         </button>
       </div>
     </section>
+  );
+}
+
+/** Grid that renders in pages of 60 so 1000+ title catalogs stay smooth. */
+export function PagedGrid({ titles, h, pageSize = 60 }: { titles: Title[]; h: CardHandlers; pageSize?: number }) {
+  const [visible, setVisible] = useState(pageSize);
+  const resetKey = `${titles.length}:${titles[0]?.id ?? ""}:${titles[titles.length - 1]?.id ?? ""}`;
+  const [lastKey, setLastKey] = useState(resetKey);
+  if (resetKey !== lastKey) {
+    setLastKey(resetKey);
+    setVisible(pageSize);
+  }
+  return (
+    <>
+      <div className="grid">
+        {titles.slice(0, visible).map((t) => (
+          <Card key={t.id} title={t} h={h} />
+        ))}
+      </div>
+      {visible < titles.length && (
+        <div className="load-more">
+          <button className="btn btn-ghost" onClick={() => setVisible((v) => v + pageSize)}>
+            Load more ({titles.length - visible} remaining)
+          </button>
+          <span>
+            Showing {Math.min(visible, titles.length)} of {titles.length}
+          </span>
+        </div>
+      )}
+    </>
   );
 }

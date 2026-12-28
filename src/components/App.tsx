@@ -4,8 +4,9 @@ import Link from "next/link";
 import type { CustomList, Preferences, RatingValue, SessionPayload, Title, WatchEntry } from "@/lib/types";
 import { ALL_GENRES, episodesFor } from "@/lib/catalog";
 import { moreLikeThis, recommend } from "@/lib/recommend";
-import { Art, Card, Row, durationLabel, fmtTime, type CardHandlers } from "./ui";
+import { Art, Card, PagedGrid, Row, durationLabel, fmtTime, type CardHandlers } from "./ui";
 import Player from "./Player";
+import AnimeHub from "./AnimeHub";
 
 export type View = "home" | "movies" | "series" | "anime" | "kids" | "adult" | "search" | "mylist" | "history" | "settings";
 
@@ -320,9 +321,50 @@ function Detail({
   onAddToList: (listId: string, t: Title) => void;
   onCreateList: (name: string, t?: Title) => void;
 }) {
-  const episodes = useMemo(() => episodesFor(title), [title]);
-  const seasons = useMemo(() => [...new Set(episodes.map((e) => e.season))], [episodes]);
-  const [season, setSeason] = useState(seasons[0] ?? 1);
+  const generatedEpisodes = useMemo(() => episodesFor(title), [title]);
+  const [season, setSeason] = useState(1);
+  const [detailData, setDetailData] = useState<{
+    cast: string[];
+    certification?: string;
+    runtimeMin?: number;
+    trailerKey?: string;
+    totalSeasons?: number;
+    totalEpisodes?: number;
+    seasonsList: { season: number; name: string; episodeCount: number }[];
+    episodes: typeof generatedEpisodes;
+    synopsis?: string;
+  } | null>(null);
+  const [detailLoading, setDetailLoading] = useState(title.source === "tmdb");
+  useEffect(() => {
+    let cancelled = false;
+    setDetailLoading(true);
+    api(`/api/title?id=${encodeURIComponent(title.id)}&season=${season}`).then(({ ok, data }) => {
+      if (cancelled) return;
+      if (ok && data.detail) setDetailData(data.detail);
+      setDetailLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [title.id, season]);
+  const enriched: Title = {
+    ...title,
+    cast: detailData?.cast?.length ? detailData.cast : title.cast,
+    maturity: detailData?.certification ?? title.maturity,
+    runtimeMin: detailData?.runtimeMin ?? title.runtimeMin,
+    seasons: detailData?.totalSeasons ?? title.seasons,
+    episodes: detailData?.totalEpisodes ?? title.episodes,
+    trailerKey: detailData?.trailerKey ?? title.trailerKey,
+    synopsis: detailData?.synopsis ?? title.synopsis,
+  };
+  const episodes = detailData ? detailData.episodes : generatedEpisodes.filter((e) => e.season === season);
+  const seasonsList =
+    detailData?.seasonsList ??
+    [...new Set(generatedEpisodes.map((e) => e.season))].map((sn) => ({
+      season: sn,
+      name: `Season ${sn}`,
+      episodeCount: generatedEpisodes.filter((e) => e.season === sn).length,
+    }));
   const [newList, setNewList] = useState("");
   const historyEntry = session.history.find((h) => h.titleId === title.id);
   const rating = session.ratings[title.id];
@@ -361,10 +403,10 @@ function Detail({
               <button className="btn btn-glass" onClick={() => onToggleList(title)}>
                 {inList ? "✓ In My List" : "+ My List"}
               </button>
-              {title.trailerKey && (
+              {enriched.trailerKey && (
                 <a
                   className="btn btn-glass"
-                  href={`https://www.youtube.com/watch?v=${title.trailerKey}`}
+                  href={`https://www.youtube.com/watch?v=${enriched.trailerKey}`}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -381,9 +423,9 @@ function Detail({
                 {matchInfo && <span className="match">{matchInfo.match}% Match</span>}
                 <span>{title.year}</span>
                 <span className="maturity" style={{ borderColor: "var(--muted)", color: "var(--text)", background: "none" }}>
-                  {title.maturity}
+                  {enriched.maturity}
                 </span>
-                <span>{durationLabel(title)}</span>
+                <span className="ep-count-pill">{durationLabel(enriched)}</span>
                 <span>★ {title.score.toFixed(1)}/10</span>
                 {title.type === "anime" && (
                   <span>
@@ -394,7 +436,7 @@ function Detail({
                 )}
               </div>
               {matchInfo && <p style={{ color: "#46d369", fontWeight: 700, marginTop: 10, fontSize: 14 }}>{matchInfo.reason}</p>}
-              <p className="syn">{title.synopsis}</p>
+              <p className="syn">{enriched.synopsis}</p>
               <div className="rate-row">
                 <span className="lbl">Rate this:</span>
                 {(
@@ -422,7 +464,7 @@ function Detail({
             <div>
               <p className="fact">
                 <span>Cast: </span>
-                {title.cast.length ? title.cast.join(", ") : "See full credits with TMDB connected"}
+                {enriched.cast.length ? enriched.cast.join(", ") : detailLoading ? "Loading cast…" : "Cast unavailable"}
               </p>
               <p className="fact">
                 <span>Genres: </span>
@@ -483,23 +525,37 @@ function Detail({
             </div>
           </div>
 
-          {episodes.length > 0 && (
+          {title.type !== "movie" && (
             <>
               <div className="ep-head">
-                <h3>Episodes</h3>
-                {seasons.length > 1 && (
+                <div>
+                  <h3>Episodes</h3>
+                  <p className="ep-total">
+                    {detailLoading && !detailData
+                      ? "Loading seasons & episodes…"
+                      : enriched.seasons
+                        ? `${enriched.seasons} Season${enriched.seasons > 1 ? "s" : ""}${enriched.episodes ? ` · ${enriched.episodes} Episodes total` : ""}`
+                        : "Episode guide"}
+                  </p>
+                </div>
+                {seasonsList.length > 1 && (
                   <select className="select" value={season} onChange={(e) => setSeason(Number(e.target.value))} aria-label="Season">
-                    {seasons.map((s) => (
-                      <option key={s} value={s}>
-                        Season {s}
+                    {seasonsList.map((sn) => (
+                      <option key={sn.season} value={sn.season}>
+                        {sn.name} ({sn.episodeCount} episode{sn.episodeCount === 1 ? "" : "s"})
                       </option>
                     ))}
                   </select>
                 )}
               </div>
-              {episodes
-                .filter((e) => e.season === season)
-                .map((e) => (
+              {detailLoading && !detailData ? (
+                <div aria-label="Loading episodes">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="ep-skeleton" />
+                  ))}
+                </div>
+              ) : episodes.length ? (
+                episodes.map((e) => (
                   <button
                     key={`${e.season}-${e.episode}`}
                     className="episode"
@@ -508,20 +564,44 @@ function Detail({
                     <span className="ep-num">{e.episode}</span>
                     <span
                       className="ep-art"
-                      style={{
-                        background: `linear-gradient(135deg, hsl(${(title.hues[0] + e.episode * 14) % 360} 72% 32%), hsl(${title.hues[1]} 80% 16%))`,
-                      }}
+                      style={
+                        e.stillUrl
+                          ? undefined
+                          : {
+                              background: `linear-gradient(135deg, hsl(${(title.hues[0] + e.episode * 14) % 360} 72% 32%), hsl(${title.hues[1]} 80% 16%))`,
+                            }
+                      }
                     >
-                      ▶
+                      {e.stillUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={e.stillUrl} alt="" loading="lazy" />
+                      ) : null}
+                      <span className="ep-play">▶</span>
                     </span>
                     <span className="ep-main">
                       <b>
                         {e.name} <span>{e.runtimeMin}m</span>
                       </b>
                       <p>{e.synopsis}</p>
+                      {(e.airDate || e.rating) && (
+                        <small className="ep-meta">
+                          {e.airDate
+                            ? new Date(`${e.airDate}T00:00:00`).toLocaleDateString(undefined, {
+                                year: "numeric",
+                                month: "short",
+                                day: "numeric",
+                              })
+                            : ""}
+                          {e.airDate && e.rating ? " · " : ""}
+                          {e.rating ? `★ ${e.rating.toFixed(1)}` : ""}
+                        </small>
+                      )}
                     </span>
                   </button>
-                ))}
+                ))
+              ) : (
+                <p style={{ color: "var(--muted)", padding: "14px 4px" }}>No episodes listed for this season yet.</p>
+              )}
             </>
           )}
 
@@ -1010,11 +1090,13 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
   const [query, setQuery] = useState("");
   const [genre, setGenre] = useState("All");
   const [sort, setSort] = useState("popularity");
+  const [remoteResults, setRemoteResults] = useState<Title[]>([]);
+  const [searching, setSearching] = useState(false);
   const [heroIdx, setHeroIdx] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
-  const [splash, setSplash] = useState(false);
+  const [splash, setSplash] = useState<"show" | "leaving" | "gone">("show");
   const [onboardGenres, setOnboardGenres] = useState<string[]>([]);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1039,14 +1121,39 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     }
   }, [loadCatalog]);
 
+  // Splash starts visible in the server-rendered HTML (no first-paint flash).
+  // The app loads behind it; on repeat visits it is removed on mount while
+  // still covering the screen, so there is never a flash either way.
   useEffect(() => {
-    if (!sessionStorage.getItem("af-splash")) {
-      setSplash(true);
-      sessionStorage.setItem("af-splash", "1");
-      const t = setTimeout(() => setSplash(false), 2800);
-      return () => clearTimeout(t);
+    if (sessionStorage.getItem("af-splash")) {
+      setSplash("gone");
+      return;
     }
+    sessionStorage.setItem("af-splash", "1");
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const leaveAt = reduced ? 550 : 2350;
+    const t1 = setTimeout(() => setSplash("leaving"), leaveAt);
+    const t2 = setTimeout(() => setSplash("gone"), leaveAt + 600);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
   }, []);
+
+  const skipSplash = useCallback(() => {
+    setSplash((cur) => {
+      if (cur !== "show") return cur;
+      setTimeout(() => setSplash("gone"), 420);
+      return "leaving";
+    });
+  }, []);
+
+  useEffect(() => {
+    if (splash !== "show") return;
+    const onKey = () => skipSplash();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [splash, skipSplash]);
 
   useEffect(() => {
     (async () => {
@@ -1207,32 +1314,72 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     },
   };
 
-  if (splash) {
-    return (
-      <div className="splash" role="presentation">
+  const splashNode =
+    splash !== "gone" ? (
+      <div
+        className={`splash${splash === "leaving" ? " leaving" : ""}`}
+        role="presentation"
+        aria-hidden={splash === "leaving"}
+        onClick={skipSplash}
+      >
+        <div className="splash-stars" aria-hidden>
+          {Array.from({ length: 22 }).map((_, i) => (
+            <i
+              key={i}
+              style={
+                {
+                  "--x": `${(i * 41 + 7) % 100}%`,
+                  "--y": `${(i * 29 + 11) % 100}%`,
+                  "--d": `${(i % 7) * 0.22}s`,
+                  "--s": `${2 + (i % 3)}px`,
+                } as React.CSSProperties
+              }
+            />
+          ))}
+        </div>
+        <div className="splash-beam" aria-hidden />
         <div className="splash-a">A</div>
-        <div className="splash-name">AintFlix</div>
+        <div className="splash-name" aria-label="AintFlix">
+          {"AINTFLIX".split("").map((ch, i) => (
+            <span key={i} style={{ animationDelay: `${0.85 + i * 0.07}s` }}>
+              {ch}
+            </span>
+          ))}
+        </div>
         <div className="splash-tag">EVERY STORY. ONE PLACE.</div>
-        <button className="splash-skip" onClick={() => setSplash(false)}>
+        <div className="splash-progress" aria-hidden>
+          <i />
+        </div>
+        <button
+          className="splash-skip"
+          onClick={(e) => {
+            e.stopPropagation();
+            skipSplash();
+          }}
+        >
           Skip intro
         </button>
       </div>
-    );
-  }
+    ) : null;
 
   if (!authChecked) {
     return (
-      <div className="loading-screen">
-        <span className="logo">
-          Aint<span>Flix</span>
-        </span>
-      </div>
+      <>
+        {splashNode}
+        <div className="loading-screen">
+          <span className="logo">
+            Aint<span>Flix</span>
+          </span>
+        </div>
+      </>
     );
   }
 
   if (!session) {
     return (
       <>
+        {splashNode}
+        <div className={splash === "leaving" ? "app-reveal" : undefined}>
         <AuthScreen
           onAuthed={async (s) => {
             setSession(s);
@@ -1240,6 +1387,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
           }}
         />
         <Footer />
+        </div>
         {toastMsg && <div className="toast">{toastMsg}</div>}
       </>
     );
@@ -1319,11 +1467,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
         <span style={{ color: "var(--muted)", fontSize: 14 }}>{genreFilter(titles).length} titles</span>
       </div>
       {genreFilter(titles).length ? (
-        <div className="grid">
-          {sorted(genreFilter(titles)).map((t) => (
-            <Card key={t.id} title={t} h={handlers} />
-          ))}
-        </div>
+        <PagedGrid titles={sorted(genreFilter(titles))} h={handlers} />
       ) : (
         <div className="empty">
           <b>Nothing here yet</b>
@@ -1333,14 +1477,35 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
     </main>
   );
 
-  const searchResults = query.trim()
-    ? catalog.filter(
-        (t) =>
-          t.name.toLowerCase().includes(query.toLowerCase()) ||
-          t.genres.some((g) => g.toLowerCase().includes(query.toLowerCase())) ||
-          t.cast.some((c) => c.toLowerCase().includes(query.toLowerCase())),
-      )
-    : [];
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setRemoteResults([]);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    const t = setTimeout(() => {
+      api(`/api/search?q=${encodeURIComponent(q)}`).then(({ ok, data }) => {
+        setSearching(false);
+        if (ok && Array.isArray(data.titles)) setRemoteResults(data.titles as Title[]);
+      });
+    }, 450);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  const searchResults = (() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const local = catalog.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.genres.some((g) => g.toLowerCase().includes(q)) ||
+        t.cast.some((c) => c.toLowerCase().includes(q)),
+    );
+    const seen = new Set(local.map((t) => t.id));
+    return [...local, ...remoteResults.filter((t) => !seen.has(t.id))];
+  })();
 
   const historyGroups = (() => {
     const groups = new Map<string, WatchEntry[]>();
@@ -1366,7 +1531,8 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
   ];
 
   return (
-    <div>
+    <div className={splash === "leaving" ? "app-reveal" : undefined}>
+      {splashNode}
       <header className={`nav${scrolled ? " scrolled" : ""}`}>
         <button className="logo" onClick={() => go("home")} aria-label="AintFlix home">
           Aint<span>Flix</span>
@@ -1552,11 +1718,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
               <p>Mature-rated movies and series (R / TV-MA), unlocked because this account is 18+. Age is self-declared at signup and can only be changed with your password.</p>
             </div>
             <div className="banner">🔞 This section contains mature themes. It never appears for kids or teen accounts, in search, or in recommendations.</div>
-            <div className="grid">
-              {sorted(catalog.filter((t) => t.adult)).map((t) => (
-                <Card key={t.id} title={t} h={handlers} />
-              ))}
-            </div>
+            <PagedGrid titles={sorted(catalog.filter((t) => t.adult))} h={handlers} />
           </main>
         ) : (
           <main className="page">
@@ -1568,54 +1730,17 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
         ))}
 
       {view === "anime" && (
-        <main className="page">
-          <div className="anime-hero">
-            <h1>Anime Hub</h1>
-            <p>
-              Simulcasts, seasonal hits and deep cuts — with sub/dub badges, episode progress and your own
-              Crunchylists-style custom lists.
-            </p>
-            <div style={{ display: "flex", gap: 11, marginTop: 20, flexWrap: "wrap", alignItems: "center" }}>
-              <span style={{ fontWeight: 800 }}>I watch anime:</span>
-              <div className="seg" style={{ background: "rgba(0,0,0,.35)" }}>
-                {(["sub", "dub"] as const).map((a) => (
-                  <button
-                    key={a}
-                    className={prefs?.animeAudio === a ? "on" : ""}
-                    style={{ color: prefs?.animeAudio === a ? "#fff" : "#e6e6f5" }}
-                    onClick={() => void savePrefs({ animeAudio: a })}
-                  >
-                    {a === "sub" ? "Subtitled" : "Dubbed"}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-          <Row
-            title="Simulcast — new episodes weekly"
-            sub="Watching in sync with Japan"
-            titles={catalog.filter((t) => t.type === "anime" && t.simulcast)}
-            h={handlers}
-          />
-          <Row
-            title="This season"
-            titles={catalog.filter((t) => t.type === "anime" && t.year >= 2023).sort((a, b) => b.popularity - a.popularity)}
-            h={handlers}
-          />
-          {["Shonen", "Romance", "Slice of Life", "Fantasy", "Action"].map((g) => (
-            <Row
-              key={g}
-              title={`${g} anime`}
-              titles={catalog.filter((t) => t.type === "anime" && t.genres.includes(g))}
-              h={handlers}
-            />
-          ))}
-          <div className="page-head" style={{ marginTop: 26 }}>
-            <h1 style={{ fontSize: 34 }}>Your lists</h1>
-            <p>Build Crunchylists-style collections for any mood.</p>
-          </div>
-          <ListManager session={session} catalog={catalog} handlers={handlers} createList={createList} setSession={setSession} toast={toast} />
-        </main>
+        <AnimeHub
+          catalog={catalog}
+          session={session}
+          handlers={handlers}
+          animeAudio={prefs?.animeAudio ?? "sub"}
+          reduceMotion={Boolean(prefs?.reduceMotion)}
+          savePrefs={savePrefs}
+          listsNode={
+            <ListManager session={session} catalog={catalog} handlers={handlers} createList={createList} setSession={setSession} toast={toast} />
+          }
+        />
       )}
 
       {view === "search" && (
@@ -1635,12 +1760,13 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
               </button>
             ))}
           </div>
+          {searching && (
+            <p style={{ padding: "0 clamp(16px,4vw,56px)", color: "var(--muted)", marginBottom: 14 }}>
+              Searching the full catalog…
+            </p>
+          )}
           {searchResults.length ? (
-            <div className="grid">
-              {sorted(searchResults).map((t) => (
-                <Card key={t.id} title={t} h={handlers} />
-              ))}
-            </div>
+            <PagedGrid titles={sorted(searchResults)} h={handlers} />
           ) : (
             <div className="empty">
               <b>{query ? `No matches for “${query}”` : "Start typing to search"}</b>
@@ -1778,6 +1904,7 @@ export default function App({ initialView = "home" }: { initialView?: View }) {
 
       {detail && (
         <Detail
+          key={detail.id}
           title={detail}
           catalog={catalog}
           session={session}

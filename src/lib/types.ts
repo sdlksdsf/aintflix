@@ -9,6 +9,10 @@ export interface Episode {
   name: string;
   runtimeMin: number;
   synopsis: string;
+  /** Real TMDB episode still (banner). Absent for seed/generated episodes. */
+  stillUrl?: string;
+  airDate?: string;
+  rating?: number;
 }
 
 export interface Title {

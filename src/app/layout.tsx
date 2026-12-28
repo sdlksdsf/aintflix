@@ -26,8 +26,8 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" data-theme="dark">
-      <body>{children}</body>
+    <html lang="en" data-theme="dark" style={{ background: "#000" }}>
+      <body style={{ background: "#0b0b10" }}>{children}</body>
     </html>
   );
 }
